@@ -3,6 +3,8 @@
 **Yet another AI skill shelf.** Yes, another one. See, update and read the skills your coding agents use, on a local page
 instead of in the terminal.
 
+https://github.com/user-attachments/assets/a53b1e5e-97af-4cf4-998c-34eac081c19a
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/shelf-dark.webp">
   <img src="docs/shelf-light.webp" alt="24 installed skills listed on the left, and drawn as coloured book spines on two shelves on the right. Above the shelves: 2.3k tokens in every session, 92.9k if all are opened, and 10 rated high risk. Yellow ribbons mark the ones with an update." width="100%">
