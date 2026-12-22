@@ -5,7 +5,7 @@ instead of in the terminal.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/shelf-dark.webp">
-  <img src="docs/shelf-light.webp" alt="24 installed skills listed on the left, and drawn as coloured book spines on two shelves on the right. Yellow ribbons mark the ones with an update." width="100%">
+  <img src="docs/shelf-light.webp" alt="24 installed skills listed on the left, and drawn as coloured book spines on two shelves on the right. Above the shelves: 2.3k tokens in every session, 92.9k if all are opened, and 10 rated high risk. Yellow ribbons mark the ones with an update." width="100%">
 </picture>
 
 Skills are folders of instructions that agents such as Claude Code and Codex follow. They pile up, they change, and few
@@ -15,6 +15,9 @@ people read them. This app puts them on a shelf:
 - **Height and thickness** are how long it is, so how much your agent has to read.
 - **The board** is a 200k-token context window. Its coloured part is what your skills would fill if an agent opened them all.
 - **A yellow ribbon** means there is an update.
+
+The numbers above the shelf say what that costs you: the tokens in every session, for names and descriptions alone, and the
+tokens if every skill is opened.
 
 It runs the [`skills`](https://github.com/vercel-labs/skills) CLI underneath and uses its files, so you can switch between
 this page and `bunx skills` at any time.
@@ -42,11 +45,14 @@ To uninstall, run `bun remove -g yaass`. Your skills stay where they are.
 **Look after what you have.** Read a skill in full, see where it came from and which agents use it. Update or remove one,
 several or everything from one source. Switch between your global skills and those of a project with the menu at the top.
 **See what changes** compares your copy with the new version before you update.
+
+![What an update to a skill changes: removed lines in red, new lines in green, and the changed words marked](docs/changes.webp)
+
 A project also shows the global skills, because its agents see them too. Turn that off with “Include global skills”.
 Skills from Claude Code plugins and from your claude.ai account are shown too, to read but not to change. Skills that you
 switched off in Claude Code are marked “Off”.
 
-![The page of one skill: a purple cover with its name, buttons to update or remove it, its source and length, and its full instructions](docs/skill.webp)
+![The page of one skill: a pink cover with its name, buttons to update it, see what changes or remove it, its source, length and security scans, and its full instructions](docs/skill.webp)
 
 **Know what is in it.** Next to its instructions, a skill can have files that an agent reads when needed, scripts that it
 runs, and data. The app lists them apart, because only the first kind costs tokens to read. It also shows the security
@@ -92,6 +98,7 @@ its own. It does contact:
 
 - **GitHub**, or wherever a skill lives, to check for updates and to fetch skills.
 - **skills.sh**, with what you type in the search field and the name of a skill you preview, to get results and scans.
+  Also with the names of your installed skills that come from public GitHub repositories, to get their scans.
 - **skills.sh** again, from the `skills` CLI, which sends
   [anonymous usage statistics](https://github.com/vercel-labs/skills#telemetry) unless you turn them off.
 
