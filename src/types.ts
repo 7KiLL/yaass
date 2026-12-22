@@ -14,8 +14,15 @@ export type Skill = {
   state: "tracked" | "untracked" | "modified";
   installedAt: string | null;
   updatedAt: string | null;
-  /** A global skill, shown while looking at a project. It can only be changed under Global skills. */
-  shared?: true;
+  /** Roughly what its name and description cost in every Claude Code session. */
+  always: number;
+  /** Changed in Claude Code. off: hidden. manual: only runs when you type its name. */
+  claude: "on" | "off" | "manual";
+  /**
+   * Shown, but can't be changed here. global: a global skill, while looking at a project. plugin: part of a Claude
+   * Code plugin. account: synced from claude.ai.
+   */
+  shared?: "global" | "plugin" | "account";
 };
 
 export type CheckResult = {

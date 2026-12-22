@@ -98,8 +98,11 @@ export async function assertScope(scope: unknown): Promise<string> {
 
 // ---------------------------------------------------------------- reading skills
 
+const matchFrontmatter = (text: string) =>
+  /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---\r?\n?/.exec(text);
+
 export function parseSkillFile(text: string): { description: string; body: string } {
-  const match = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---\r?\n?/.exec(text);
+  const match = matchFrontmatter(text);
   if (!match) return { description: "", body: text };
   const body = text.slice(match[0].length);
   let description: unknown;
@@ -144,8 +147,128 @@ async function readLock(scope: string): Promise<Lock | null> {
   }
 }
 
-export async function listSkills(scope: string): Promise<Skill[]> {
-  const [skills, lock] = await Promise.all([runJson<CliSkill>(["ls", scopeFlag(scope)], scope), readLock(scope)]);
+/** What Claude Code lists to the model. It cuts the text at this length. */
+const LONGEST_LISTING = 1536;
+
+export function listing(name: string, text: string, override?: unknown): Pick<Skill, "always" | "claude"> {
+  if (override === "off") return { always: 0, claude: "off" };
+  const manual = /^disable-model-invocation:\s*["']?true\b/m.test(matchFrontmatter(text)?.[1] ?? "");
+  if (manual || override === "user-invocable-only") return { always: 0, claude: "manual" };
+  const about = override === "name-only" ? "" : parseSkillFile(text).description.slice(0, LONGEST_LISTING);
+  return { always: tokens(name + about), claude: "on" };
+}
+
+const CLAUDE_DIR = process.env.CLAUDE_CONFIG_DIR || join(HOME, ".claude");
+
+const readJson = (file: string): Promise<Record<string, any>> =>
+  readFile(file, "utf8")
+    .then((text) => JSON.parse(text) ?? {})
+    .catch(() => ({}));
+
+/** Skills switched off in Claude Code, with /skills. The more specific file wins. */
+async function skillOverrides(scope: string): Promise<Record<string, unknown>> {
+  const files = [join(CLAUDE_DIR, "settings.json")];
+  if (scope !== "global") files.push(join(scope, ".claude/settings.json"), join(scope, ".claude/settings.local.json"));
+  return Object.assign({}, ...(await Promise.all(files.map(readJson))).map((settings) => settings.skillOverrides));
+}
+
+/** `dir` itself if it is a skill, or the skills right inside it. */
+async function skillFolders(dir: string): Promise<string[]> {
+  if (existsSync(join(dir, "SKILL.md"))) return [dir];
+  const names = await readdir(dir).catch(() => []);
+  return names.filter((n) => !n.startsWith(".") && existsSync(join(dir, n, "SKILL.md"))).map((n) => join(dir, n));
+}
+
+/** A plugin's skills are in `skills` and the folders its manifest adds, or the plugin is itself one skill. */
+async function pluginSkills(root: string): Promise<string[]> {
+  const manifest = await readJson(join(root, ".claude-plugin/plugin.json"));
+  const extra = [manifest.skills ?? []].flat().filter((d) => typeof d === "string" && !d.split("/").includes(".."));
+  const dirs = extra.length === 0 && !existsSync(join(root, "skills")) ? [root] : ["skills", ...extra].map((d) => join(root, d));
+  return [...new Set((await Promise.all(dirs.map(skillFolders))).flat())];
+}
+
+type Plugin = { id: string; enabled: boolean; installPath?: string; projectPath?: string };
+
+/** The plugins that are switched on, by id. A project can switch on others, so Claude Code is asked from inside it. */
+async function claudePlugins(cwd: string): Promise<Map<string, string>> {
+  const roots = new Map<string, string>();
+  const claude = Bun.which("claude", { PATH: process.env.PATH ?? "" });
+  if (!claude) return roots;
+  const proc = Bun.spawn([claude, "plugin", "list", "--json"], {
+    cwd,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "ignore",
+    timeout: 20_000,
+  });
+  const output = await new Response(proc.stdout).text();
+  let plugins: Plugin[];
+  try {
+    plugins = JSON.parse(output);
+  } catch {
+    throw new UserError("Claude Code did not say which plugins it has. Run `claude plugin list` to see why.");
+  }
+  for (const { id, enabled, installPath, projectPath } of plugins)
+    if (enabled && installPath && (!projectPath || projectPath === cwd)) roots.set(id, installPath);
+  return roots;
+}
+
+/**
+ * Skills that Claude Code loads without the skills CLI knowing: from plugins, and synced from claude.ai.
+ * ponytail: plugins can also have old-style commands, and MCP servers can have skills. Add those if the numbers are off.
+ */
+export async function listClaudeSkills(scope: string): Promise<Skill[]> {
+  const accounts = join(CLAUDE_DIR, "skills/synced");
+  const [plugins, overrides, accountNames] = await Promise.all([
+    claudePlugins(scope === "global" ? HOME : scope),
+    skillOverrides(scope),
+    readdir(accounts).catch(() => []),
+  ]);
+  const found = await Promise.all([
+    ...[...plugins].map(async ([id, root]) =>
+      (await pluginSkills(root)).map((path) => ({ path, source: id, prefix: id.split("@")[0]!, shared: "plugin" as const })),
+    ),
+    ...accountNames
+      .filter((name) => !name.startsWith("."))
+      .map(async (name) =>
+        (await skillFolders(join(accounts, name))).map((path) => ({
+          path,
+          source: "claude.ai",
+          prefix: "anthropic-skills",
+          shared: "account" as const,
+        })),
+      ),
+  ]);
+  return Promise.all(
+    found.flat().map(async ({ path, source, prefix, shared }) => {
+      const text = await readFile(join(path, "SKILL.md"), "utf8");
+      const name = basename(path);
+      const full = `${prefix}:${name}`;
+      return {
+        name,
+        path,
+        agents: ["Claude Code"],
+        source,
+        sourceUrl: null,
+        state: "untracked",
+        description: parseSkillFile(text).description,
+        tokens: tokens(text),
+        ...listing(full, text, shared === "plugin" ? undefined : overrides[full]), // overrides don't apply to plugins
+        installedAt: null,
+        updatedAt: null,
+        shared,
+      } satisfies Skill;
+    }),
+  );
+}
+
+/** project: whose Claude Code settings count, when these are the global skills. */
+export async function listSkills(scope: string, project = scope): Promise<Skill[]> {
+  const [skills, lock, overrides] = await Promise.all([
+    runJson<CliSkill>(["ls", scopeFlag(scope)], scope),
+    readLock(scope),
+    skillOverrides(project),
+  ]);
   return Promise.all(
     skills.map(async ({ path, ...s }) => {
       if (!path) return null;
@@ -160,6 +283,7 @@ export async function listSkills(scope: string): Promise<Skill[]> {
         state: s.status === "untracked" ? "untracked" : s.status === "modified" ? "modified" : "tracked",
         description: parseSkillFile(text).description,
         tokens: tokens(text),
+        ...listing(s.name, text, overrides[s.name]),
         installedAt: date?.installedAt ?? null,
         updatedAt: date?.updatedAt ?? null,
       } satisfies Skill;
@@ -168,7 +292,8 @@ export async function listSkills(scope: string): Promise<Skill[]> {
 }
 
 async function findSkill(scope: string, path: string): Promise<Skill> {
-  const skill = (await listSkills(scope)).find((s) => s.path === path);
+  const isIt = (s: Skill) => s.path === path;
+  const skill = (await listSkills(scope)).find(isIt) ?? (await listClaudeSkills(scope)).find(isIt);
   if (!skill) throw new UserError("That skill is no longer installed.");
   return skill;
 }
@@ -534,7 +659,7 @@ export function parseDiff(diff: string): FileChange[] {
 export async function previewUpdate(scope: string, path: string): Promise<FileChange[]> {
   const skill = await findSkill(scope, path);
   const lock = await readLock(scope);
-  const entry = lock?.skills[skill.name];
+  const entry = skill.shared ? undefined : lock?.skills[skill.name];
   if (!lock || !entry) throw new UserError("This skill is not tracked, so there is nothing to compare it with.");
   const dir = await mkdtemp(join(tmpdir(), "yaass-"));
   try {

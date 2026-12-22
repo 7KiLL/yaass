@@ -98,6 +98,15 @@ test("code blocks are highlighted, and stay escaped", async () => {
   expect(html).toContain('<code class="language-nope">&lt;b&gt;');
 });
 
+test("what Claude Code lists in every session", () => {
+  const file = (more: string) => `---\nname: a\ndescription: abcdefgh\n${more}---\nBody`;
+  expect(skills.listing("abcd", file(""))).toEqual({ always: 3, claude: "on" });
+  expect(skills.listing("abcd", file(""), "name-only")).toEqual({ always: 1, claude: "on" });
+  expect(skills.listing("abcd", file(""), "off")).toEqual({ always: 0, claude: "off" });
+  expect(skills.listing("abcd", file("disable-model-invocation: true\n"))).toEqual({ always: 0, claude: "manual" });
+  expect(skills.listing("", `---\ndescription: ${"x".repeat(9999)}\n---\n`).always).toBe(384);
+});
+
 test("what an agent does with a file", () => {
   const text = (s: string) => new TextEncoder().encode(s);
   expect(skills.kindOf("references/a.md", 0o755, text("# Hi"))).toBe("read"); // some repositories mark everything executable
@@ -154,6 +163,41 @@ describe("with the real CLI in a throwaway home", () => {
     expect((await skills.listScopes()).map((s) => s.name)).toEqual(["Global", "repo"]);
     expect(skills.assertScope("/etc")).rejects.toThrow();
   });
+
+  test("skills from Claude Code plugins and claude.ai, and the ones switched off", async () => {
+    const skill = async (dir: string) => {
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "SKILL.md"), "---\ndescription: Hi\n---\n");
+    };
+    const plugin = join(home, "plugins/kit");
+    await skill(join(plugin, "skills/one"));
+    await skill(join(plugin, "extra/two"));
+    await skill(join(plugin, "elsewhere/three"));
+    await skill(join(home, "outside/four"));
+    await mkdir(join(plugin, ".claude-plugin"));
+    await writeFile(join(plugin, ".claude-plugin/plugin.json"), '{"skills":["./extra/","../../outside"]}');
+    await skill(join(home, "plugins/off/skills/five"));
+    await skill(join(home, ".claude/skills/synced/account/pdf"));
+    await writeFile(join(home, ".claude/settings.json"), '{"skillOverrides":{"mine":"off","one":"off"}}');
+    // A stand-in, so the real Claude Code never runs here.
+    const list = [
+      { id: "kit@shop", enabled: true, installPath: plugin },
+      { id: "kit@shop", enabled: true, installPath: plugin, projectPath: "/somewhere/else" },
+      { id: "off@shop", enabled: false, installPath: join(home, "plugins/off") },
+    ];
+    await mkdir(join(home, "bin"));
+    await writeFile(join(home, "bin/claude"), `#!/bin/sh\necho '${JSON.stringify(list)}'\n`, { mode: 0o755 });
+    const path = process.env.PATH;
+    process.env.PATH = `${join(home, "bin")}:${path}`;
+    const found = await skills.listClaudeSkills("global").finally(() => (process.env.PATH = path));
+
+    expect(found.map((s) => [s.name, s.source, s.shared, s.claude])).toEqual([
+      ["one", "kit@shop", "plugin", "on"], // switching skills off by name doesn't work for plugins
+      ["two", "kit@shop", "plugin", "on"],
+      ["pdf", "claude.ai", "account", "on"],
+    ]);
+    expect((await skills.listSkills("global")).find((s) => s.name === "mine")).toMatchObject({ claude: "off", always: 0 });
+  }, 30_000);
 
   test("removing a hand-written skill keeps a copy", async () => {
     expect(await skills.listSkills("global")).toMatchObject([

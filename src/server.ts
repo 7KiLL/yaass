@@ -58,7 +58,11 @@ type Handler = (url: URL, body: Record<string, unknown>) => Promise<unknown>;
 
 const api: Record<string, Handler> = {
   "GET /api/scopes": () => skills.listScopes(),
-  "GET /api/skills": async (url) => skills.listSkills(await skills.assertScope(url.searchParams.get("scope"))),
+  "GET /api/skills": async (url) => {
+    const scope = await skills.assertScope(url.searchParams.get("scope"));
+    return skills.listSkills(scope, await skills.assertScope(url.searchParams.get("project") ?? scope));
+  },
+  "GET /api/claude": async (url) => skills.listClaudeSkills(await skills.assertScope(url.searchParams.get("scope"))),
   "GET /api/check": async (url) => skills.checkUpdates(await skills.assertScope(url.searchParams.get("scope"))),
   "GET /api/skill": async (url) =>
     skills.readSkill(await skills.assertScope(url.searchParams.get("scope")), url.searchParams.get("path") ?? ""),

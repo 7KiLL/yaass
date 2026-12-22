@@ -174,10 +174,10 @@ const Security = ({ audits }: { audits: Audit[] }) => (
   </dd>
 );
 
-type Status = "shared" | "outdated" | "deleted_upstream" | "untracked" | "modified" | "unknown" | "current" | "unchecked";
+type Status = "global" | "plugin" | "account" | "outdated" | "deleted_upstream" | "untracked" | "modified" | "unknown" | "current" | "unchecked";
 
 function statusOf(skill: Skill, checks: Map<string, CheckResult>): Status {
-  if (skill.shared) return "shared";
+  if (skill.shared) return skill.shared;
   if (skill.state === "untracked") return "untracked";
   const check = checks.get(skill.name)?.status;
   if (check === "outdated" || check === "deleted_upstream") return check;
@@ -187,7 +187,9 @@ function statusOf(skill: Skill, checks: Map<string, CheckResult>): Status {
 }
 
 const STATUS: Record<Status, { short: string; long: string }> = {
-  shared: { short: "Global", long: "Installed globally, so every project has it. Update or remove it under Global skills." },
+  global: { short: "Global", long: "Installed globally, so every project has it. Update or remove it under Global skills." },
+  plugin: { short: "Plugin", long: "Part of a Claude Code plugin. To update it or switch it off, type /plugin in Claude Code." },
+  account: { short: "claude.ai", long: "Synced from your claude.ai account. Switch it off in your skills there." },
   outdated: { short: "Update", long: "Update available" },
   deleted_upstream: {
     short: "Deleted upstream",
@@ -279,17 +281,21 @@ function App() {
   const shared = useLoad(
     wantsGlobal
       ? async (signal) =>
-          (await get<Skill[]>("/api/skills", { scope: "global" }, signal)).map((s): Skill => ({ ...s, shared: true }))
+          (await get<Skill[]>("/api/skills", { scope: "global", project: scope }, signal)).map(
+            (s): Skill => ({ ...s, shared: "global" }),
+          )
       : null,
-    [wantsGlobal],
+    [wantsGlobal, scope],
   );
+  const [withClaude, setWithClaude] = useState(localStorage.getItem("withClaude") !== "false");
+  const claude = useLoad(withClaude ? (signal) => get<Skill[]>("/api/claude", { scope }, signal) : null, [withClaude, scope]);
 
   const audits = useLoad((signal) => get<Audits>("/api/audits", { scope }, signal), [scope]);
   const sharedAudits = useLoad(
     wantsGlobal ? (signal) => get<Audits>("/api/audits", { scope: "global" }, signal) : null,
     [wantsGlobal],
   );
-  const auditsOf = (s: Skill) => (s.shared ? sharedAudits : audits).data?.[s.name] ?? [];
+  const auditsOf = (s: Skill) => (s.shared === "global" ? sharedAudits : s.shared ? null : audits)?.data?.[s.name] ?? [];
 
   useEffect(() => {
     if (scopes.data && !current) setScope("global"); // the remembered project is gone
@@ -462,6 +468,12 @@ function App() {
           project={current && current.id !== "global" ? current.name : null}
           skills={skills}
           shared={shared}
+          claude={claude}
+          withClaude={withClaude}
+          setWithClaude={(on) => {
+            localStorage.setItem("withClaude", String(on));
+            setWithClaude(on);
+          }}
           withGlobal={withGlobal}
           setWithGlobal={(on) => {
             localStorage.setItem("withGlobal", String(on));
@@ -582,6 +594,9 @@ function Installed(props: {
   project: string | null;
   skills: Skill[] | null;
   shared: { data: Skill[] | null; error: string | null };
+  claude: { data: Skill[] | null; error: string | null };
+  withClaude: boolean;
+  setWithClaude: (on: boolean) => void;
   withGlobal: boolean;
   setWithGlobal: (on: boolean) => void;
   manageGlobal: () => void;
@@ -603,7 +618,7 @@ function Installed(props: {
   const [openPath, setOpenPath] = useState<string | null>(null);
   const [ticked, setTicked] = useState<Set<string>>(new Set());
 
-  const all = skills ? [...skills, ...(props.shared.data ?? [])] : [];
+  const all = skills ? [...skills, ...(props.shared.data ?? []), ...(props.claude.data ?? [])] : [];
   const withStatus = (status: Status) => all.filter((s) => statusOf(s, checks) === status);
   const outdated = withStatus("outdated");
   const highRisk = all.filter((s) => props.auditsOf(s).some(isHighRisk));
@@ -630,8 +645,13 @@ function Installed(props: {
     });
     const bySource = new Map<string, Skill[]>();
     for (const s of shown.sort((a, b) => a.name.localeCompare(b.name))) bySource.set(s.source ?? "", [...(bySource.get(s.source ?? "") ?? []), s]);
-    return [...bySource].sort(([a], [b]) => (a === "" ? 1 : b === "" ? -1 : a.localeCompare(b)));
-  }, [skills, props.shared.data, checks, query, active, highRisk.length]);
+    // What you can change here comes first, then what comes with Claude Code.
+    const rank = ([source, members]: [string, Skill[]]) => {
+      const from = members[0]!.shared;
+      return from === "account" ? 3 : from === "plugin" ? 2 : source === "" ? 1 : 0;
+    };
+    return [...bySource].sort((a, b) => rank(a) - rank(b) || a[0].localeCompare(b[0]));
+  }, [skills, props.shared.data, props.claude.data, checks, query, active, highRisk.length]);
 
   const toggle = (paths: string[], on: boolean) =>
     setTicked((old) => {
@@ -673,6 +693,16 @@ function Installed(props: {
               Include global skills
             </label>
           )}
+          {(!props.withClaude || (props.claude.data?.length ?? 0) > 0) && (
+            <label class="include">
+              <input
+                type="checkbox"
+                checked={props.withClaude}
+                onChange={(e) => props.setWithClaude(e.currentTarget.checked)}
+              />
+              Include plugins and claude.ai
+            </label>
+          )}
           {filters.some((f) => f.id !== "all" && f.n > 0) && (
             <div class="filters" role="group" aria-label="Show">
               {filters
@@ -703,6 +733,7 @@ function Installed(props: {
         </div>
 
         {props.error && <Problem text={props.error} retry={props.reload} />}
+        {props.claude.error && <Problem text={`Unable to load the skills from plugins. ${props.claude.error}`} />}
         {props.shared.error && <Problem text={`Unable to load the global skills. ${props.shared.error}`} />}
         {!skills && !props.error && <Loading label="Loading skills" />}
         {skills?.length === 0 && (
@@ -777,9 +808,12 @@ function Installed(props: {
                         onClick={() => show(s.path)}
                       >
                         <span class="name">{s.name}</span>
-                        {STATUS[status].short && status !== "untracked" && (
-                          <span class={`status ${status}`}>{STATUS[status].short}</span>
-                        )}
+                        <span class="statuses">
+                          {s.claude !== "on" && <span class="status">{s.claude === "off" ? "Off" : "Manual"}</span>}
+                          {STATUS[status].short && status !== "untracked" && (
+                            <span class={`status ${status}`}>{STATUS[status].short}</span>
+                          )}
+                        </span>
                         <span class="tokens" title={words(s.tokens)}>
                           {short(s.tokens)}
                         </span>
@@ -799,7 +833,7 @@ function Installed(props: {
           <SkillDetail
             key={open.path}
             skill={open}
-            scope={open.shared ? "global" : props.scope}
+            scope={open.shared === "global" ? "global" : props.scope}
             status={statusOf(open, checks)}
             reason={checks.get(open.name)?.reason ?? null}
             busy={busy}
@@ -854,12 +888,18 @@ function Overview(props: {
 }) {
   const { outdated, checkState } = props;
   const agents = [...new Set(props.skills.flatMap((s) => s.agents))].sort();
-  const shared = props.skills.filter((s) => s.shared).length;
-  const own = props.skills.length - shared;
+  const from = (kind: Skill["shared"]) => props.skills.filter((s) => s.shared === kind).length;
+  const own = from(undefined);
+  const included = [
+    from("global") > 0 && count(from("global"), "global skill"),
+    from("plugin") > 0 && `${from("plugin")} from plugins`,
+    from("account") > 0 && `${from("account")} from claude.ai`,
+  ].filter((text) => text !== false);
   const sum = (skills: Skill[]) => skills.reduce((n, s) => n + s.tokens, 0);
   const longest = Math.max(1, ...props.skills.map((s) => s.tokens));
-  // Same four characters a token as on the server.
-  const always = props.shelf.flatMap(([, members]) => members).reduce((n, s) => n + (s.name.length + s.description.length) / 4, 0);
+  const all = props.shelf.flatMap(([, members]) => members);
+  const total = sum(all);
+  const always = all.reduce((n, s) => n + s.always, 0);
   const [hovered, setHovered] = useState<Skill | null>(null);
   return (
     <div class="overview">
@@ -867,7 +907,7 @@ function Overview(props: {
         <div>
           <h2>{props.title}</h2>
           <p class="lede">
-            Used by {list.format(agents)}.{shared > 0 && ` Includes ${count(shared, "global skill")}.`}
+            Used by {list.format(agents)}.{included.length > 0 && ` Includes ${list.format(included)}.`}
           </p>
         </div>
         {own > 0 && !checkState.loading && !checkState.error && (
@@ -891,9 +931,11 @@ function Overview(props: {
         <p>
           {outdated.length > 0
             ? "Updating replaces any edits you made to those files. The current versions are backed up first."
-            : shared > 0
-              ? "This project’s own skills are up to date."
-              : "Everything is up to date."}
+            : included.length === 0
+              ? "Everything is up to date."
+              : props.project
+                ? "This project’s own skills are up to date."
+                : "The skills you installed are up to date."}
           {props.failed > 0 && ` ${count(props.failed, "skill")} could not be checked.`}
         </p>
       )}
@@ -935,13 +977,13 @@ function Overview(props: {
         <span>
           {hovered
             ? `${hovered.name}: ${short(hovered.tokens)} tokens, ${percent.format(hovered.tokens / CONTEXT_WINDOW)} of the window`
-            : `${short(sum(props.shelf.flatMap(([, members]) => members)))} tokens if an agent opens them all`}
+            : `${short(total)} tokens if an agent opens them all${total > CONTEXT_WINDOW ? ", more than fits" : ""}`}
         </span>
         <span>{short(CONTEXT_WINDOW)} context window</span>
       </p>
       <p class="key">
-        Up to {short(always)} of those tokens are loaded in every session: the names and descriptions, which tell an agent
-        when to open a skill.
+        Up to {short(always)} of those tokens are loaded in every Claude Code session: the names and descriptions, which
+        tell it when to open a skill.
       </p>
       <p class="key">
         Colour shows the source. The taller and thicker the spine, the longer the instructions. A ribbon means an update.
@@ -1048,11 +1090,12 @@ function SkillDetail(props: {
             </button>
           </>
         )}
-        {skill.shared ? (
+        {skill.shared === "global" && (
           <button class="btn" disabled={props.busy} onClick={props.manageGlobal}>
             Go to Global skills
           </button>
-        ) : (
+        )}
+        {!skill.shared && (
           <button class="btn danger-quiet" disabled={props.busy} onClick={props.remove}>
             Remove skill
           </button>
@@ -1072,6 +1115,16 @@ function SkillDetail(props: {
         )}
         <dt>Length</dt>
         <dd>{words(skill.tokens)}</dd>
+        {skill.claude !== "on" && (
+          <>
+            <dt>Claude Code</dt>
+            <dd>
+              {skill.claude === "off"
+                ? "Switched off, so Claude Code doesn’t load it. Other agents still do. Type /skills there to change that."
+                : "Not listed to the agent. It only runs when you type its name."}
+            </dd>
+          </>
+        )}
         {skill.state !== "untracked" && (
           <>
             <dt>Security</dt>

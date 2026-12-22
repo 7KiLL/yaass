@@ -490,6 +490,14 @@ kbd:not(:first-child, kbd + kbd) {
   font-variant-numeric: tabular-nums;
   color: var(--text-muted);
 }
+.actions:empty {
+  display: none;
+}
+.statuses {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+}
 .status.outdated {
   padding-inline: 0.4rem;
   border-radius: 0.1875rem;

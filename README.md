@@ -43,6 +43,8 @@ To uninstall, run `bun remove -g yaass`. Your skills stay where they are.
 several or everything from one source. Switch between your global skills and those of a project with the menu at the top.
 **See what changes** compares your copy with the new version before you update.
 A project also shows the global skills, because its agents see them too. Turn that off with “Include global skills”.
+Skills from Claude Code plugins and from your claude.ai account are shown too, to read but not to change. Skills that you
+switched off in Claude Code are marked “Off”.
 
 ![The page of one skill: a purple cover with its name, buttons to update or remove it, its source and length, and its full instructions](docs/skill.webp)
 
