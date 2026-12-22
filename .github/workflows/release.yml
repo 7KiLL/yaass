@@ -1,0 +1,24 @@
+# Push a tag such as v0.1.0 to publish a GitHub release. People install that tag with Bun, so there is nothing to build.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.5.0
+      - run: bun install --frozen-lockfile
+      - run: bun run check
+      - run: bun test
+      - name: The version matches the tag
+        run: test "v$(bun src/server.ts --version)" = "$GITHUB_REF_NAME"
+      - run: gh release create "$GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

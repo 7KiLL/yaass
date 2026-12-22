@@ -1,0 +1,27 @@
+{
+  "name": "yaass",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "yaass": "src/server.ts"
+  },
+  "scripts": {
+    "start": "bun src/server.ts",
+    "dev": "bun --watch src/server.ts --no-open",
+    "build": "bun build.ts",
+    "test": "bun test",
+    "check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@fontsource-variable/onest": "^5.3.2",
+    "@fontsource-variable/sofia-sans-extra-condensed": "^5.3.1",
+    "preact": "^11.3.0",
+    "skills": "1.12.2"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.5.0",
+    "typescript": "^7.1.2"
+  }
+}
