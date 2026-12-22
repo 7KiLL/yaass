@@ -858,6 +858,8 @@ function Overview(props: {
   const own = props.skills.length - shared;
   const sum = (skills: Skill[]) => skills.reduce((n, s) => n + s.tokens, 0);
   const longest = Math.max(1, ...props.skills.map((s) => s.tokens));
+  // Same four characters a token as on the server.
+  const always = props.shelf.flatMap(([, members]) => members).reduce((n, s) => n + (s.name.length + s.description.length) / 4, 0);
   const [hovered, setHovered] = useState<Skill | null>(null);
   return (
     <div class="overview">
@@ -936,6 +938,10 @@ function Overview(props: {
             : `${short(sum(props.shelf.flatMap(([, members]) => members)))} tokens if an agent opens them all`}
         </span>
         <span>{short(CONTEXT_WINDOW)} context window</span>
+      </p>
+      <p class="key">
+        Up to {short(always)} of those tokens are loaded in every session: the names and descriptions, which tell an agent
+        when to open a skill.
       </p>
       <p class="key">
         Colour shows the source. The taller and thicker the spine, the longer the instructions. A ribbon means an update.
