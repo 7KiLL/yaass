@@ -6,7 +6,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, join } from "node:path";
 import hljs from "highlight.js/lib/common";
 import { getSupportedAgents } from "skills";
-import type { Audit, Change, CheckResult, FileChange, FileDoc, FoundSkill, Preview, Scope, Skill, SkillDoc, SkillFile } from "./types";
+import type { Audit, Change, CheckResult, DiffLine, FileChange, FileDoc, FoundSkill, Preview, Scope, Skill, SkillDoc, SkillFile } from "./types";
 
 const HOME = process.env.HOME ?? homedir();
 // The standalone build contains the CLI and calls itself to run it. See the end of server.ts.
@@ -636,6 +636,78 @@ export const undoChange = (id: unknown): Promise<Outcome> =>
 
 // ---------------------------------------------------------------- what an update would change
 
+type Parts = { text: string; changed: boolean }[];
+
+/** Which words differ between two versions of a line, or null if so much does that marking them only adds noise. */
+export function wordDiff(before: string, after: string): [Parts, Parts] | null {
+  const split = (line: string): string[] => line.match(/[\p{L}\p{N}_]+|\s+|./gu) ?? [];
+  const a = split(before);
+  const b = split(after);
+  if (a.length * b.length > 1_000_000) return null;
+  // Longest common subsequence, counted in characters: common[i, j] is for a from i and b from j.
+  const width = b.length + 1;
+  const common = new Uint32Array((a.length + 1) * width);
+  for (let i = a.length - 1; i >= 0; i--)
+    for (let j = b.length - 1; j >= 0; j--)
+      common[i * width + j] =
+        a[i] === b[j]
+          ? common[(i + 1) * width + j + 1]! + a[i]!.length
+          : Math.max(common[(i + 1) * width + j]!, common[i * width + j + 1]!);
+  if (common[0]! < Math.max(before.length, after.length) / 2) return null;
+
+  const same: [Set<number>, Set<number>] = [new Set(), new Set()];
+  for (let i = 0, j = 0; i < a.length && j < b.length; ) {
+    if (a[i] === b[j]) {
+      same[0].add(i++);
+      same[1].add(j++);
+    } else if (common[(i + 1) * width + j]! >= common[i * width + j + 1]!) i++;
+    else j++;
+  }
+  const parts = (words: string[], kept: Set<number>) => {
+    const out: Parts = [];
+    words.forEach((text, i) => {
+      // A space between two changed words belongs to the change, so it reads as one.
+      const between = i > 0 && i < words.length - 1 && !text.trim() && !kept.has(i - 1) && !kept.has(i + 1);
+      const changed = !kept.has(i) || between;
+      const last = out.at(-1);
+      if (last?.changed === changed) last.text += text;
+      else out.push({ text, changed });
+    });
+    return out;
+  };
+  return [parts(a, same[0]), parts(b, same[1])];
+}
+
+function diffLines(hunks: string): DiffLine[] {
+  const lines: DiffLine[] = [];
+  let next = 1; // the line of the old file that comes next
+  let removed: { parts: Parts }[] = []; // lines still waiting for the one that replaces them
+  for (const raw of hunks.split("\n")) {
+    const start = /^@@ -(\d+)/.exec(raw)?.[1];
+    const kind = ({ " ": "same", "+": "added", "-": "removed" } as const)[raw[0] ?? ""];
+    if (start) {
+      if (Number(start) > next) lines.push({ kind: "gap", skipped: Number(start) - next });
+      next = Number(start);
+    }
+    if (!kind) continue; // also "\ No newline at end of file"
+    const text = raw.slice(1);
+    const line = { kind, parts: [{ text, changed: false }] };
+    if (kind !== "added") next++;
+    if (kind === "same") removed = [];
+    if (kind === "removed") {
+      if (lines.at(-1)?.kind === "added") removed = [];
+      removed.push(line);
+    }
+    if (kind === "added") {
+      const old = removed.shift();
+      const words = old && wordDiff(old.parts[0]!.text, text);
+      if (words) [old.parts, line.parts] = words;
+    }
+    lines.push(line);
+  }
+  return lines;
+}
+
 /** `git diff` of two folders, a part per file. */
 export function parseDiff(diff: string): FileChange[] {
   return diff
@@ -647,8 +719,15 @@ export function parseDiff(diff: string): FileChange[] {
       const path =
         /^(?:\+\+\+|---) "?(?:old|new)\/(.+?)"?\t?$/m.exec(head)?.[1] ?? /^diff --git "?old\/(.+?)"? "?(?:old|new)\//.exec(head)?.[1] ?? "?";
       const change = /^new file/m.test(head) ? "added" : /^deleted file/m.test(head) ? "removed" : "changed";
-      const shown = part.slice(start, start + LONGEST_FILE);
-      return { path, change, html: start < 0 ? null : codeBlock(shown, "diff") };
+      const hunks = start < 0 ? "" : part.slice(start);
+      return {
+        path,
+        change,
+        added: hunks.match(/^\+/gm)?.length ?? 0,
+        removed: hunks.match(/^-/gm)?.length ?? 0,
+        lines: start < 0 ? null : diffLines(hunks.slice(0, LONGEST_FILE)),
+        cut: hunks.length > LONGEST_FILE,
+      };
     });
 }
 

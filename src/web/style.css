@@ -38,6 +38,7 @@
   --text: light-dark(#161616, #f2f2f2);
   --text-muted: light-dark(#595959, #b0b0b0);
   --danger: light-dark(#b3261e, #ff9b8f);
+  --added: light-dark(#17693a, #7fd6a0);
   --ribbon: #ffd21f;
   --on-ribbon: #161616;
   --display: "Sofia", "Arial Narrow", sans-serif;
@@ -546,6 +547,41 @@ kbd:not(:first-child, kbd + kbd) {
   margin-block-start: 0.625rem;
   color: var(--text-muted);
 }
+/* the numbers to see first */
+.figures {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1.5rem 3.5rem;
+  margin-block-start: 2.25rem;
+}
+.figures h3 {
+  font-size: 1.0625rem;
+  font-weight: 600;
+}
+.figures b {
+  display: block;
+  margin-block-end: 0.375rem;
+  font: 800 4rem/0.85 var(--display);
+}
+.figures sup {
+  margin-inline-start: 0.2em;
+  font-size: 1.625rem;
+  line-height: 1;
+  vertical-align: top;
+  color: var(--text-muted);
+}
+.figures button {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+.figures .risky,
+.figures button {
+  color: var(--danger);
+}
 .shelf {
   display: flex;
   flex-wrap: wrap;
@@ -623,7 +659,7 @@ kbd:not(:first-child, kbd + kbd) {
   justify-content: space-between;
   gap: 0 2rem;
   margin-block-end: 1.25rem;
-  font-size: 0.875rem;
+  font-weight: 600;
 }
 .spine.outdated::after,
 .cover.outdated::after {
@@ -778,19 +814,83 @@ summary {
   overflow-wrap: anywhere;
 }
 .change {
-  margin-block-start: 1.5rem;
+  margin-block-start: 0.25rem;
 }
-.change h4 {
-  margin-block-end: 0.5rem;
+.note + .change {
+  margin-block-start: 1.25rem;
+}
+.change summary {
+  padding-block: 0.375rem;
   font-weight: 600;
 }
-.change .markdown {
-  max-inline-size: none;
+.change summary > :not(:first-child) {
+  margin-inline-start: 0.25rem;
 }
-/* Instructions are prose with very long lines, so a comparison wraps them. */
-.change pre {
+.change :is(.plus, .minus) {
+  font-size: 0.875rem;
+  font-variant-numeric: tabular-nums;
+}
+.plus {
+  color: var(--added);
+}
+.minus {
+  color: var(--danger);
+}
+.diff {
+  margin-block: 0.25rem 0.5rem;
+  padding-block: 0.5rem;
+  overflow: hidden;
+  border-radius: 0.375rem;
+  background: var(--wall);
+  font: 0.875rem/1.6 var(--mono);
+  font-variant-ligatures: none;
+}
+/* Instructions are prose with very long lines, so they wrap. The sign keeps its own column. */
+.diff > :is(div, ins, del) {
+  display: block;
+  position: relative;
+  min-block-size: 1lh;
+  padding-inline: 2.25rem 1rem;
+  text-decoration: none;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+.diff > :is(ins, del) {
+  background: color-mix(in srgb, var(--tint) 13%, transparent);
+}
+.diff > :is(ins, del)::before {
+  position: absolute;
+  inset-inline-start: 1rem;
+  color: var(--tint);
+  font-weight: 700;
+}
+.diff ins {
+  --tint: var(--added);
+}
+.diff ins::before {
+  content: "+";
+}
+.diff del {
+  --tint: var(--danger);
+}
+.diff del::before {
+  content: "−";
+}
+.diff mark {
+  border-radius: 0.1875rem;
+  background: color-mix(in srgb, var(--tint) 32%, transparent);
+  color: inherit;
+}
+.diff p {
+  margin-block: 0.5rem;
+  padding: 0.25rem 1rem 0.25rem 2.25rem;
+  border-block: 1px solid var(--line);
+  font: 0.8125rem/1.5 "Onest", sans-serif;
+  color: var(--text-muted);
+}
+.diff p:first-child {
+  margin-block-start: -0.5rem;
+  border-block-start: 0;
 }
 .installed-note {
   color: var(--text-muted);
@@ -806,8 +906,7 @@ summary {
   margin-block-start: 2rem;
 }
 .facts h3 {
-  font-size: 1.0625rem;
-  font-weight: 600;
+  font: 800 2rem/1 var(--display);
 }
 .facts p {
   margin-block: 0.25rem 0.75rem;

@@ -6,7 +6,7 @@ import type {
   Audit,
   Change,
   CheckResult,
-  FileChange,
+  DiffLine, FileChange,
   FileDoc,
   FoundSkill,
   Outcome,
@@ -897,9 +897,9 @@ function Overview(props: {
   ].filter((text) => text !== false);
   const sum = (skills: Skill[]) => skills.reduce((n, s) => n + s.tokens, 0);
   const longest = Math.max(1, ...props.skills.map((s) => s.tokens));
-  const all = props.shelf.flatMap(([, members]) => members);
-  const total = sum(all);
-  const always = all.reduce((n, s) => n + s.always, 0);
+  const total = sum(props.skills);
+  const always = props.skills.reduce((n, s) => n + s.always, 0);
+  const shown = sum(props.shelf.flatMap(([, members]) => members)); // the shelf follows the filter
   const [hovered, setHovered] = useState<Skill | null>(null);
   return (
     <div class="overview">
@@ -940,6 +940,29 @@ function Overview(props: {
         </p>
       )}
 
+      <div class="figures">
+        <h3>
+          <b>
+            {short(always)}
+            <sup>{percent.format(always / CONTEXT_WINDOW)}</sup>
+          </b>
+          tokens in every session
+        </h3>
+        <h3>
+          <b>
+            {short(total)}
+            <sup>{percent.format(total / CONTEXT_WINDOW)}</sup>
+          </b>
+          tokens if all are opened
+        </h3>
+        {props.highRisk > 0 && (
+          <h3 class="risky">
+            <b>{props.highRisk}</b>
+            <button onClick={() => props.show("high_risk")}>rated high risk</button>
+          </h3>
+        )}
+      </div>
+
       {/* The list beside it has the same skills in words, so keyboards and screen readers skip the picture. */}
       <div class="shelf" aria-hidden="true">
         {props.shelf.map(([source, members]) =>
@@ -977,31 +1000,20 @@ function Overview(props: {
         <span>
           {hovered
             ? `${hovered.name}: ${short(hovered.tokens)} tokens, ${percent.format(hovered.tokens / CONTEXT_WINDOW)} of the window`
-            : `${short(total)} tokens if an agent opens them all${total > CONTEXT_WINDOW ? ", more than fits" : ""}`}
+            : `${short(shown)} tokens if an agent opens them all${shown > CONTEXT_WINDOW ? ", more than fits" : ""}`}
         </span>
         <span>{short(CONTEXT_WINDOW)} context window</span>
       </p>
       <p class="key">
-        Up to {short(always)} of those tokens are loaded in every Claude Code session: the names and descriptions, which
-        tell it when to open a skill.
+        Colour shows the source. The taller and thicker the spine, the longer the instructions. A ribbon means an update.
       </p>
       <p class="key">
-        Colour shows the source. The taller and thicker the spine, the longer the instructions. A ribbon means an update.
+        Percentages are of a {short(CONTEXT_WINDOW)} context window. In every session, Claude Code loads at most the names and
+        descriptions, to know when to open a skill.
+        {props.highRisk > 0 && " High risk is the rating of a security scanner on skills.sh, not proof of anything bad."}
       </p>
 
       <div class="facts">
-        {props.highRisk > 0 && (
-          <section>
-            <h3>{props.highRisk} rated high risk</h3>
-            <p>
-              By at least one security scanner on skills.sh. That isn’t proof of anything bad, but read them, and the scan
-              report, before you rely on them.
-            </p>
-            <button class="btn" onClick={() => props.show("high_risk")}>
-              Show high risk
-            </button>
-          </section>
-        )}
         {props.deleted > 0 && (
           <section>
             <h3>{props.deleted} deleted upstream</h3>
@@ -1236,6 +1248,34 @@ function FileText(props: { scope: string; path: string; file: string }) {
   );
 }
 
+function Diff({ lines }: { lines: DiffLine[] }) {
+  return (
+    <div class="diff">
+      {lines.map((line) => {
+        if (line.kind === "gap") return <p>{count(line.skipped, "unchanged line")}</p>;
+        const text = line.parts.map((part) => (part.changed ? <mark>{part.text}</mark> : part.text));
+        return line.kind === "added" ? <ins>{text}</ins> : line.kind === "removed" ? <del>{text}</del> : <div>{text}</div>;
+      })}
+    </div>
+  );
+}
+
+/** Draws the lines only once opened: an update can touch a hundred files. */
+function ChangedFile({ change: c, ...props }: { change: FileChange; open: boolean }) {
+  const [open, setOpen] = useState(props.open);
+  return (
+    <details class="change" open={open} onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary>
+        <code>{c.path}</code>{" "}
+        {c.change !== "changed" && <span class="status">{c.change === "added" ? "New file" : "Removed"}</span>}{" "}
+        {c.added > 0 && <span class="plus">+{c.added}</span>} {c.removed > 0 && <span class="minus">−{c.removed}</span>}
+      </summary>
+      {open && (c.lines ? <Diff lines={c.lines} /> : <p class="note">There is no text to compare.</p>)}
+      {open && c.cut && <p class="note">This file is long, so only the beginning is shown.</p>}
+    </details>
+  );
+}
+
 function Changes({ scope, skill }: { scope: string; skill: Skill }) {
   const changes = useLoad(
     (signal) => get<FileChange[]>("/api/changes", { scope, path: skill.path }, signal),
@@ -1248,17 +1288,12 @@ function Changes({ scope, skill }: { scope: string; skill: Skill }) {
       {changes.data && (
         <p class="note">
           {changes.data.length > 0
-            ? "Red lines go away, including any edits of yours. Shaded lines are new. Nothing has been updated yet."
+            ? `${count(changes.data.length, "file")} would change. Red goes away, including any edits of yours. Green is new.`
             : "The files stay the same. Updating only renews the record of which version you have."}
         </p>
       )}
       {changes.data?.map((c) => (
-        <section class="change">
-          <h4>
-            <code>{c.path}</code> <span class="status">{c.change}</span>
-          </h4>
-          {c.html ? <Markdown html={c.html} /> : <p class="note">There is no text to compare.</p>}
-        </section>
+        <ChangedFile key={c.path} change={c} open={c.path === "SKILL.md" || changes.data!.length <= 5} />
       ))}
     </>
   );

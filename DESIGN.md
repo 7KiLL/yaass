@@ -19,10 +19,12 @@ readers use the list and skip the shelf.
 
 ## Rules
 
-1. **Colour always means something.** Cloth colours are sources, yellow is an update, red is removal or failure. The
+1. **Colour always means something.** Cloth colours are sources, yellow is an update, red is removal, failure or high risk, green is
+   new text in a comparison. The
    rest of the interface is grey, highlighted code included. Never use a cloth colour for a button.
-2. **One loud thing.** The shelf and the cover are loud. The list, facts and forms stay quiet.
-3. **Two typefaces.** Sofia Sans Extra Condensed for spines, covers and the big title, because skill names are long and
+2. **Loud where it counts.** The shelf, the cover, and the numbers above the shelf: what the skills cost, and how many are
+   rated high risk. They come first, because a big shelf pushes everything else off the screen. The list and forms stay quiet.
+3. **Two typefaces.** Sofia Sans Extra Condensed for spines, covers, titles and big numbers, because skill names are long and
    spines are narrow. Onest for everything else. Both have Cyrillic.
 4. **Motion only answers a click.** A spine becomes its cover, and lifts under the pointer. Both are off with reduced motion.
 5. **Say what happens.** "Update 3 skills", then "Updated 3 skills". Sentence case, no jargon.
@@ -45,6 +47,7 @@ They live at the top of `src/web/style.css`. Light and dark share the cloth colo
 | `--text-muted` | `#595959` | `#b0b0b0` | Second line of text |
 | `--ribbon` | `#ffd21f` | `#ffd21f` | Updates |
 | `--danger` | `#b3261e` | `#ff9b8f` | Remove, errors |
+| `--added` | `#17693a` | `#7fd6a0` | What an update adds |
 | `--cloth` | seven colours | the same | Sources, in the order first seen |
 
 ## References

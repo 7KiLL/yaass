@@ -36,7 +36,20 @@ export type SkillFile = { path: string; kind: "read" | "run" | "other"; bytes: n
 export type SkillDoc = { html: string; files: SkillFile[] };
 /** cut: too long, so this is only the beginning. */
 export type FileDoc = { html: string; cut: boolean };
-export type FileChange = { path: string; change: "added" | "removed" | "changed"; html: string | null };
+/** gap: unchanged lines that are left out. changed: the words that differ from the line it replaces. */
+export type DiffLine =
+  | { kind: "gap"; skipped: number }
+  | { kind: "same" | "added" | "removed"; parts: { text: string; changed: boolean }[] };
+
+/** What an update would do to one file. lines is null if it isn't text. cut: only the beginning is in lines. */
+export type FileChange = {
+  path: string;
+  change: "added" | "removed" | "changed";
+  added: number;
+  removed: number;
+  lines: DiffLine[] | null;
+  cut: boolean;
+};
 export type FoundSkill = { name: string; source: string; installs: number | null; description: string | null };
 export type Audit = { scanner: string; risk: string; alerts: number; url: string };
 export type Preview = SkillDoc & { description: string; tokens: number; audits: Audit[] };

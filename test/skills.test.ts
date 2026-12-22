@@ -117,7 +117,7 @@ test("what an agent does with a file", () => {
   expect(skills.kindOf("data/a.csv", 0o644, text("a,b"))).toBe("other");
 });
 
-test("a diff becomes one part per file, and stays escaped", () => {
+test("a diff becomes one part per file", () => {
   const changes = skills.parseDiff(
     [
       "diff --git old/SKILL.md new/SKILL.md\nindex 1..2 100644\n--- old/SKILL.md\n+++ new/SKILL.md\n@@ -1 +1 @@\n-old\n+<img src=x>\n",
@@ -126,13 +126,32 @@ test("a diff becomes one part per file, and stays escaped", () => {
       "diff --git old/p.png new/p.png\nindex 1..2 100644\nBinary files old/p.png and new/p.png differ\n",
     ].join(""),
   );
-  expect(changes.map((c) => [c.path, c.change, c.html !== null])).toEqual([
-    ["SKILL.md", "changed", true],
-    ["a b.md", "added", true],
-    ["gone.md", "removed", true],
-    ["p.png", "changed", false],
+  expect(changes.map((c) => [c.path, c.change, c.added, c.removed, c.lines !== null])).toEqual([
+    ["SKILL.md", "changed", 1, 1, true],
+    ["a b.md", "added", 1, 0, true],
+    ["gone.md", "removed", 0, 1, true],
+    ["p.png", "changed", 0, 0, false],
   ]);
-  expect(changes[0]!.html).toContain("&lt;img src=x&gt;");
+});
+
+test("a diff marks the changed words and counts the lines it leaves out", () => {
+  const head = "diff --git old/a.md new/a.md\n--- old/a.md\n+++ new/a.md\n";
+  const hunks = "@@ -4,2 +4,2 @@ # Title\n kept\n-has 98 good rules, all short\n+has 141 good rules, all short\n@@ -10 +10 @@\n-one thing\n+unrelated text\n\\ No newline at end of file\n";
+  const part = (text: string, changed = false) => ({ text, changed });
+  expect(skills.parseDiff(head + hunks)[0]!.lines).toEqual([
+    { kind: "gap", skipped: 3 },
+    { kind: "same", parts: [part("kept")] },
+    { kind: "removed", parts: [part("has "), part("98", true), part(" good rules, all short")] },
+    { kind: "added", parts: [part("has "), part("141", true), part(" good rules, all short")] },
+    { kind: "gap", skipped: 4 },
+    { kind: "removed", parts: [part("one thing")] },
+    { kind: "added", parts: [part("unrelated text")] },
+  ]);
+  expect(skills.wordDiff("keep this one two and the rest", "keep this three four and the rest")![1]).toEqual([
+    part("keep this "),
+    part("three four", true),
+    part(" and the rest"),
+  ]);
 });
 
 test("only a newer plain version counts as an upgrade", () => {
