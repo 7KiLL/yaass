@@ -1,14 +1,15 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 // A throwaway HOME, set before the module reads it, so these tests can never touch real skills.
 const home = await mkdtemp(join(tmpdir(), "yaass-"));
 process.env.HOME = home;
 process.env.XDG_DATA_HOME = ""; // empty counts as unset, so backups must still land in HOME
 delete process.env.XDG_STATE_HOME;
+for (const name of ["XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR", "HERMES_HOME"]) delete process.env[name];
 delete process.env.YAASS_PROJECTS;
 const skills = await import("../src/skills");
 const { isAllowed } = await import("../src/server");
@@ -89,6 +90,42 @@ test("a skill's markdown can't run code, load images or navigate the app", async
   expect(html).toContain("noopener");
 });
 
+test("code blocks are highlighted, and stay escaped", async () => {
+  const html = await skills.renderMarkdown('```bash\necho "<img src=x>" &lt; # hi\n```\n\n```nope\n<b>\n```\n');
+  expect(html).toContain('<span class="hljs-comment"># hi</span>');
+  expect(html).toContain("&lt;img src=x&gt;");
+  expect(html).toContain("&amp;lt;");
+  expect(html).toContain('<code class="language-nope">&lt;b&gt;');
+});
+
+test("what an agent does with a file", () => {
+  const text = (s: string) => new TextEncoder().encode(s);
+  expect(skills.kindOf("references/a.md", 0o755, text("# Hi"))).toBe("read"); // some repositories mark everything executable
+  expect(skills.kindOf("scripts/a.py", 0o644, text("print()"))).toBe("run");
+  expect(skills.kindOf("bin/tool", 0o755, new Uint8Array([0x7f, 0x45, 0]))).toBe("run");
+  expect(skills.kindOf("tool", 0o644, text("#!/bin/sh\n"))).toBe("run");
+  expect(skills.kindOf("LICENSE.txt", 0o644, text("MIT"))).toBe("other");
+  expect(skills.kindOf("data/a.csv", 0o644, text("a,b"))).toBe("other");
+});
+
+test("a diff becomes one part per file, and stays escaped", () => {
+  const changes = skills.parseDiff(
+    [
+      "diff --git old/SKILL.md new/SKILL.md\nindex 1..2 100644\n--- old/SKILL.md\n+++ new/SKILL.md\n@@ -1 +1 @@\n-old\n+<img src=x>\n",
+      "diff --git new/a b.md new/a b.md\nnew file mode 100644\nindex 0..2\n--- /dev/null\n+++ new/a b.md\t\n@@ -0,0 +1 @@\n+x\n",
+      "diff --git old/gone.md old/gone.md\ndeleted file mode 100644\nindex 2..0\n--- old/gone.md\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n",
+      "diff --git old/p.png new/p.png\nindex 1..2 100644\nBinary files old/p.png and new/p.png differ\n",
+    ].join(""),
+  );
+  expect(changes.map((c) => [c.path, c.change, c.html !== null])).toEqual([
+    ["SKILL.md", "changed", true],
+    ["a b.md", "added", true],
+    ["gone.md", "removed", true],
+    ["p.png", "changed", false],
+  ]);
+  expect(changes[0]!.html).toContain("&lt;img src=x&gt;");
+});
+
 test("only a newer plain version counts as an upgrade", () => {
   expect(newer("v0.10.0", "0.9.0")).toBe("0.10.0");
   for (const tag of ["v0.9.0", "v0.8.9", "0.10.0", "v1.0.0-beta", "v1.0.0 --force", null]) expect(newer(tag, "0.9.0")).toBeNull();
@@ -129,5 +166,39 @@ describe("with the real CLI in a throwaway home", () => {
     expect(existsSync(join(home, ".claude/skills/mine"))).toBe(false);
     expect(backup).toStartWith(join(home, ".local/share/yaass/backups"));
     expect(await readFile(join(backup!, "mine/SKILL.md"), "utf8")).toContain("By hand");
+  }, 30_000);
+
+  test("undoing a removal puts back files, links and the lock entry", async () => {
+    const dir = join(home, ".agents/skills/linked");
+    const link = join(home, ".claude/skills/linked");
+    const lockFile = join(home, ".agents/.skill-lock.json");
+    await mkdir(join(dir, "scripts"), { recursive: true });
+    await writeFile(join(dir, "SKILL.md"), "---\nname: linked\ndescription: Linked\n---\n# Hi\n");
+    await writeFile(join(dir, "scripts/run.sh"), "echo hi\n");
+    await symlink("/etc/hostname", join(dir, "outside.txt"));
+    await symlink("../../.agents/skills/linked", link);
+    const entry = { installedAt: "2026-01-01T00:00:00.000Z", skillFolderHash: "a", skillPath: "SKILL.md", source: "a/b", sourceType: "github", sourceUrl: "https://github.com/a/b.git", updatedAt: "2026-01-01T00:00:00.000Z" };
+    const lock = `${JSON.stringify({ skills: { linked: entry, other: entry }, version: 3 }, null, 2)}\n`;
+    await writeFile(lockFile, lock);
+
+    const path = (await skills.listSkills("global")).find((s) => s.name === "linked")!.path;
+    expect((await skills.listFiles(dir)).map((f) => f.path)).toEqual(["scripts/run.sh"]);
+    expect((await skills.readSkillFile("global", path, "scripts/run.sh")).html).toContain("hi");
+    for (const bad of ["outside.txt", "../../.skill-lock.json", "/etc/hostname"])
+      expect(skills.readSkillFile("global", path, bad)).rejects.toThrow("no longer there");
+
+    const { backup } = await skills.removeSkills("global", ["linked"]);
+    // Undo writes to these paths, so make sure that they are all in the throwaway HOME.
+    const { places } = JSON.parse(await readFile(join(backup!, ".undo.json"), "utf8")).skills[0];
+    expect(places).toHaveLength(2);
+    for (const place of places) expect(place.path).toStartWith(home);
+    expect(existsSync(dir) || existsSync(link)).toBe(false);
+    expect(JSON.parse(await readFile(lockFile, "utf8")).skills.linked).toBeUndefined();
+
+    await skills.undoChange(basename(backup!));
+    expect(await readFile(join(dir, "scripts/run.sh"), "utf8")).toBe("echo hi\n");
+    expect(await readlink(link)).toBe("../../.agents/skills/linked");
+    expect(await readFile(lockFile, "utf8")).toBe(lock);
+    for (const bad of ["../x", "nope", "", null]) expect(skills.undoChange(bad)).rejects.toThrow("not found");
   }, 30_000);
 });

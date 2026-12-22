@@ -14,6 +14,8 @@ export type Skill = {
   state: "tracked" | "untracked" | "modified";
   installedAt: string | null;
   updatedAt: string | null;
+  /** A global skill, shown while looking at a project. It can only be changed under Global skills. */
+  shared?: true;
 };
 
 export type CheckResult = {
@@ -22,11 +24,17 @@ export type CheckResult = {
   reason: string | null;
 };
 
-export type SkillDoc = { html: string; files: string[] };
+/** read: text an agent may open when it needs it. run: scripts and programs. other: data, images, settings. */
+export type SkillFile = { path: string; kind: "read" | "run" | "other"; bytes: number; tokens: number; binary: boolean };
+export type SkillDoc = { html: string; files: SkillFile[] };
+/** cut: too long, so this is only the beginning. */
+export type FileDoc = { html: string; cut: boolean };
+export type FileChange = { path: string; change: "added" | "removed" | "changed"; html: string | null };
 export type FoundSkill = { name: string; source: string; installs: number | null; description: string | null };
-export type Audit = { scanner: string; risk: string; alerts: number };
+export type Audit = { scanner: string; risk: string; alerts: number; url: string };
 export type Preview = SkillDoc & { description: string; tokens: number; audits: Audit[] };
 export type Change = { name: string | null; status: string; error: string | null };
 /** ready: installed, and used after a restart. */
 export type AppVersion = { version: string; next: { version: string; ready: boolean } | null };
+/** backup: the folder with the copies. Undo takes its name. */
 export type Outcome = { results: Change[]; backup: string | null };

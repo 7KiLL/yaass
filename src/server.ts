@@ -62,13 +62,22 @@ const api: Record<string, Handler> = {
   "GET /api/check": async (url) => skills.checkUpdates(await skills.assertScope(url.searchParams.get("scope"))),
   "GET /api/skill": async (url) =>
     skills.readSkill(await skills.assertScope(url.searchParams.get("scope")), url.searchParams.get("path") ?? ""),
+  "GET /api/file": async (url) =>
+    skills.readSkillFile(
+      await skills.assertScope(url.searchParams.get("scope")),
+      url.searchParams.get("path") ?? "",
+      url.searchParams.get("file") ?? "",
+    ),
+  "GET /api/changes": async (url) =>
+    skills.previewUpdate(await skills.assertScope(url.searchParams.get("scope")), url.searchParams.get("path") ?? ""),
+  "GET /api/audits": async (url) => skills.auditInstalled(await skills.assertScope(url.searchParams.get("scope"))),
   "GET /api/search": (url) => skills.searchSkills(url.searchParams.get("q") ?? ""),
   "GET /api/repository": async (url) => skills.listRepository(skills.assertSource(url.searchParams.get("source"))),
   "GET /api/preview": async (url) => {
     const source = skills.assertSource(url.searchParams.get("source"));
     const [name] = skills.assertNames([url.searchParams.get("name")]);
-    const [preview, audits] = await Promise.all([skills.previewSkill(source, name!), skills.auditSkill(source, name!)]);
-    return { ...preview, audits };
+    const [preview, audits] = await Promise.all([skills.previewSkill(source, name!), skills.auditSkills(source, [name!])]);
+    return { ...preview, audits: audits[name!] ?? [] };
   },
   "GET /api/version": async () => appVersion(),
   "POST /api/restart": async () => {
@@ -83,6 +92,7 @@ const api: Record<string, Handler> = {
     ),
   "POST /api/update": async (_, body) =>
     skills.updateSkills(await skills.assertScope(body.scope), skills.assertNames(body.names)),
+  "POST /api/undo": (_, body) => skills.undoChange(body.backup),
   "POST /api/remove": async (_, body) =>
     skills.removeSkills(await skills.assertScope(body.scope), skills.assertNames(body.names)),
 };

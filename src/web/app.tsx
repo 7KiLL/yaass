@@ -1,7 +1,21 @@
 import { render, type ComponentChildren } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import logo from "./logo.svg" with { type: "text" };
-import type { AppVersion, Change, CheckResult, FoundSkill, Outcome, Preview, Scope, Skill, SkillDoc } from "../types";
+import type {
+  AppVersion,
+  Audit,
+  Change,
+  CheckResult,
+  FileChange,
+  FileDoc,
+  FoundSkill,
+  Outcome,
+  Preview,
+  Scope,
+  Skill,
+  SkillDoc,
+  SkillFile,
+} from "../types";
 
 // ---------------------------------------------------------------- helpers
 
@@ -28,11 +42,26 @@ const post = (path: string, body: unknown) =>
 const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const list = new Intl.ListFormat("en", { type: "conjunction" });
 const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
+const size = new Intl.NumberFormat("en", { notation: "compact", style: "unit", unit: "byte", unitDisplay: "narrow" });
 const date = new Intl.DateTimeFormat("en-GB", { dateStyle: "medium" });
 const shorten = (path: string) => path.replace(/^\/(?:home|Users)\/[^/]+/, "~");
 const isRepository = (text: string) => /^(https:\/\/|git@)\S+$/.test(text) || /^[\w][\w.-]*\/[\w.-]+$/.test(text);
 
+const short = (tokens: number) => compact.format(tokens).toLowerCase();
+const percent = new Intl.NumberFormat("en", { style: "percent", maximumSignificantDigits: 2 });
 const words = (tokens: number) => `About ${(Math.round(tokens / 100) * 100 || 100).toLocaleString("en")} tokens when an agent opens it`;
+
+/** The board under the shelf is this long. ponytail: one common size. Models differ, so make it a choice if that matters. */
+const CONTEXT_WINDOW = 200_000;
+
+/** In em. The longest skill gets the tallest spine, and a name that doesn't fit its spine gets smaller. */
+function spineSize({ name, tokens }: Skill, longest: number) {
+  const height = 6.5 + 5.5 * (tokens / longest);
+  return {
+    spine: { width: `${Math.min(3.2, Math.max(1.3, Math.sqrt(tokens) / 27))}em`, height: `${height}em` },
+    name: { fontSize: `${Math.min(1, Math.max(0.5, height / (name.length * 0.38 + 1)))}em` },
+  };
+}
 
 /**
  * Every source on the shelf gets its own colour, and keeps it. No source, or not installed: no colour.
@@ -123,9 +152,32 @@ const Loading = ({ label }: { label: string }) => (
 /** Safe: the server escapes raw HTML and strips everything but web links. See renderMarkdown. */
 const Markdown = ({ html }: { html: string }) => <div class="markdown" dangerouslySetInnerHTML={{ __html: html }} />;
 
-type Status = "outdated" | "deleted_upstream" | "untracked" | "modified" | "unknown" | "current" | "unchecked";
+const isRisky = (a: Audit) => !["safe", "low"].includes(a.risk) || a.alerts > 0;
+/** Many ordinary skills are rated medium, so only these are worth pointing out. */
+const isHighRisk = (a: Audit) => a.risk === "high" || a.risk === "critical";
+
+const Security = ({ audits }: { audits: Audit[] }) => (
+  <dd>
+    {audits.length === 0
+      ? "No scan results for this skill"
+      : audits.map((a, i) => (
+          <>
+            {i > 0 && " · "}
+            <span class={isRisky(a) ? "risky" : undefined}>
+              <External href={a.url}>
+                {a.scanner}: {a.risk}
+                {a.alerts > 0 && `, ${count(a.alerts, "alert")}`}
+              </External>
+            </span>
+          </>
+        ))}
+  </dd>
+);
+
+type Status = "shared" | "outdated" | "deleted_upstream" | "untracked" | "modified" | "unknown" | "current" | "unchecked";
 
 function statusOf(skill: Skill, checks: Map<string, CheckResult>): Status {
+  if (skill.shared) return "shared";
   if (skill.state === "untracked") return "untracked";
   const check = checks.get(skill.name)?.status;
   if (check === "outdated" || check === "deleted_upstream") return check;
@@ -135,6 +187,7 @@ function statusOf(skill: Skill, checks: Map<string, CheckResult>): Status {
 }
 
 const STATUS: Record<Status, { short: string; long: string }> = {
+  shared: { short: "Global", long: "Installed globally, so every project has it. Update or remove it under Global skills." },
   outdated: { short: "Update", long: "Update available" },
   deleted_upstream: {
     short: "Deleted upstream",
@@ -192,7 +245,9 @@ function NewVersion({ tell }: { tell: (text: string) => void }) {
   );
 }
 
-type Notice = { kind: "done" | "error"; text: string; detail?: string };
+/** undo: the name of the backup to go back to. */
+type Notice = { kind: "done" | "error"; text: string; detail?: string; undo?: string };
+type Audits = Record<string, Audit[]>;
 type Act = (kind: "install" | "update" | "remove", names: string[], source?: string) => Promise<boolean>;
 
 const VERBS = {
@@ -217,6 +272,24 @@ function App() {
 
   const scopes = useLoad(() => request<Scope[]>("/api/scopes"), []);
   const current = scopes.data?.find((s) => s.id === scope);
+
+  // An agent in a project sees the global skills too.
+  const [withGlobal, setWithGlobal] = useState(localStorage.getItem("withGlobal") !== "false");
+  const wantsGlobal = withGlobal && scope !== "global";
+  const shared = useLoad(
+    wantsGlobal
+      ? async (signal) =>
+          (await get<Skill[]>("/api/skills", { scope: "global" }, signal)).map((s): Skill => ({ ...s, shared: true }))
+      : null,
+    [wantsGlobal],
+  );
+
+  const audits = useLoad((signal) => get<Audits>("/api/audits", { scope }, signal), [scope]);
+  const sharedAudits = useLoad(
+    wantsGlobal ? (signal) => get<Audits>("/api/audits", { scope: "global" }, signal) : null,
+    [wantsGlobal],
+  );
+  const auditsOf = (s: Skill) => (s.shared ? sharedAudits : audits).data?.[s.name] ?? [];
 
   useEffect(() => {
     if (scopes.data && !current) setScope("global"); // the remembered project is gone
@@ -252,9 +325,9 @@ function App() {
     return () => controller.abort();
   }, [scope, checkRun]);
 
-  // Good news leaves on its own. Errors stay until dismissed or replaced.
+  // Good news leaves on its own, unless you can still undo it. Errors stay until dismissed or replaced.
   useEffect(() => {
-    if (notice?.kind !== "done") return;
+    if (notice?.kind !== "done" || notice.undo) return;
     const timer = setTimeout(() => setNotice(null), 12_000);
     return () => clearTimeout(timer);
   }, [notice]);
@@ -267,6 +340,7 @@ function App() {
       const { results, backup } = await post(`/api/${kind}`, { scope, names, source });
       const failed = results.filter((r: Change) => r.error !== null);
       const done = results.filter((r) => r.error === null && r.name);
+      const undo = backup && kind !== "install" && done.length > 0 ? backup.split("/").at(-1) : undefined;
       if (kind !== "remove")
         setChecks((old) => {
           const next = new Map(old);
@@ -280,12 +354,14 @@ function App() {
             failed.length === 1 && failed[0]!.name ? failed[0]!.name : count(failed.length, "skill")
           }.`,
           detail: failed.map((r) => (r.name ? `${r.name}: ${r.error}` : r.error)).join("\n"),
+          undo,
         });
       else
         setNotice({
           kind: "done",
           text: `${VERBS[kind].done} ${subject}.`,
           detail: backup ? `Backup saved in ${shorten(backup)}` : undefined,
+          undo,
         });
       return failed.length === 0;
     } catch (error) {
@@ -294,6 +370,21 @@ function App() {
     } finally {
       setBusy(null);
       setVersion((v) => v + 1);
+    }
+  };
+
+  const undo = async (backup: string) => {
+    setNotice(null);
+    setBusy("Undoing…");
+    try {
+      const { results } = await post("/api/undo", { backup });
+      setNotice({ kind: "done", text: `Put back ${list.format(results.map((r) => r.name!))}, as before.` });
+    } catch (error) {
+      setNotice({ kind: "error", text: "Unable to undo.", detail: (error as Error).message, undo: backup });
+    } finally {
+      setBusy(null);
+      setVersion((v) => v + 1);
+      setCheckRun((n) => n + 1);
     }
   };
 
@@ -370,6 +461,14 @@ function App() {
           scope={scope}
           project={current && current.id !== "global" ? current.name : null}
           skills={skills}
+          shared={shared}
+          withGlobal={withGlobal}
+          setWithGlobal={(on) => {
+            localStorage.setItem("withGlobal", String(on));
+            setWithGlobal(on);
+          }}
+          manageGlobal={() => setScope("global")}
+          auditsOf={auditsOf}
           error={skillsError}
           reload={() => setVersion((v) => v + 1)}
           checks={checks}
@@ -399,10 +498,10 @@ function App() {
               <Spinner /> {busy}
             </p>
           )}
-          {!busy && notice?.kind === "done" && <NoticeCard notice={notice} close={() => setNotice(null)} />}
+          {!busy && notice?.kind === "done" && <NoticeCard notice={notice} undo={undo} close={() => setNotice(null)} />}
         </div>
         <div role="alert">
-          {!busy && notice?.kind === "error" && <NoticeCard notice={notice} close={() => setNotice(null)} />}
+          {!busy && notice?.kind === "error" && <NoticeCard notice={notice} undo={undo} close={() => setNotice(null)} />}
         </div>
       </div>
 
@@ -423,13 +522,18 @@ function App() {
   );
 }
 
-function NoticeCard({ notice, close }: { notice: Notice; close: () => void }) {
+function NoticeCard({ notice, undo, close }: { notice: Notice; undo: (backup: string) => void; close: () => void }) {
   return (
     <div class={`notice ${notice.kind}`}>
       <div>
         <p>{notice.text}</p>
         {notice.detail && <p class="detail">{notice.detail}</p>}
       </div>
+      {notice.undo && (
+        <button class="btn" onClick={() => undo(notice.undo!)}>
+          Undo
+        </button>
+      )}
       <button class="btn quiet" onClick={close}>
         Dismiss
       </button>
@@ -471,12 +575,17 @@ function RemoveDialog({ skills, close, confirm }: { skills: Skill[]; close: () =
 
 // ---------------------------------------------------------------- installed
 
-type Filter = "all" | "outdated" | "untracked" | "deleted_upstream";
+type Filter = "all" | "outdated" | "untracked" | "deleted_upstream" | "high_risk";
 
 function Installed(props: {
   scope: string;
   project: string | null;
   skills: Skill[] | null;
+  shared: { data: Skill[] | null; error: string | null };
+  withGlobal: boolean;
+  setWithGlobal: (on: boolean) => void;
+  manageGlobal: () => void;
+  auditsOf: (skill: Skill) => Audit[];
   error: string | null;
   reload: () => void;
   checks: Map<string, CheckResult>;
@@ -494,9 +603,10 @@ function Installed(props: {
   const [openPath, setOpenPath] = useState<string | null>(null);
   const [ticked, setTicked] = useState<Set<string>>(new Set());
 
-  const all = skills ?? [];
+  const all = skills ? [...skills, ...(props.shared.data ?? [])] : [];
   const withStatus = (status: Status) => all.filter((s) => statusOf(s, checks) === status);
   const outdated = withStatus("outdated");
+  const highRisk = all.filter((s) => props.auditsOf(s).some(isHighRisk));
   const open = all.find((s) => s.path === openPath) ?? null;
   const selected = all.filter((s) => ticked.has(s.path));
   const selectedOutdated = selected.filter((s) => statusOf(s, checks) === "outdated");
@@ -506,6 +616,7 @@ function Installed(props: {
     { id: "outdated", label: "Updates", n: outdated.length },
     { id: "untracked", label: "Not tracked", n: withStatus("untracked").length },
     { id: "deleted_upstream", label: "Deleted upstream", n: withStatus("deleted_upstream").length },
+    { id: "high_risk", label: "High risk", n: highRisk.length },
   ];
   // A filter empties itself once its last skill is updated or removed.
   const active = filters.find((f) => f.id === filter)!.n > 0 ? filter : "all";
@@ -514,12 +625,13 @@ function Installed(props: {
     const words = query.toLowerCase().split(/\s+/).filter(Boolean);
     const shown = all.filter((s) => {
       const text = `${s.name} ${s.description} ${s.source ?? ""}`.toLowerCase();
-      return words.every((w) => text.includes(w)) && (active === "all" || statusOf(s, checks) === active);
+      const listed = active === "all" || (active === "high_risk" ? highRisk.includes(s) : statusOf(s, checks) === active);
+      return listed && words.every((w) => text.includes(w));
     });
     const bySource = new Map<string, Skill[]>();
     for (const s of shown.sort((a, b) => a.name.localeCompare(b.name))) bySource.set(s.source ?? "", [...(bySource.get(s.source ?? "") ?? []), s]);
     return [...bySource].sort(([a], [b]) => (a === "" ? 1 : b === "" ? -1 : a.localeCompare(b)));
-  }, [skills, checks, query, active]);
+  }, [skills, props.shared.data, checks, query, active, highRisk.length]);
 
   const toggle = (paths: string[], on: boolean) =>
     setTicked((old) => {
@@ -551,6 +663,16 @@ function Installed(props: {
             value={query}
             onInput={(e) => setQuery(e.currentTarget.value)}
           />
+          {props.project && (
+            <label class="include">
+              <input
+                type="checkbox"
+                checked={props.withGlobal}
+                onChange={(e) => props.setWithGlobal(e.currentTarget.checked)}
+              />
+              Include global skills
+            </label>
+          )}
           {filters.some((f) => f.id !== "all" && f.n > 0) && (
             <div class="filters" role="group" aria-label="Show">
               {filters
@@ -581,10 +703,11 @@ function Installed(props: {
         </div>
 
         {props.error && <Problem text={props.error} retry={props.reload} />}
+        {props.shared.error && <Problem text={`Unable to load the global skills. ${props.shared.error}`} />}
         {!skills && !props.error && <Loading label="Loading skills" />}
         {skills?.length === 0 && (
           <div class="empty">
-            <h2>No skills in this project</h2>
+            <h2>This project has no skills of its own</h2>
             <p>Skills installed here are only visible to agents working in this repository. Global skills still apply.</p>
             <button class="btn" onClick={props.discover}>
               Find skills
@@ -607,21 +730,23 @@ function Installed(props: {
         )}
 
         {groups.map(([source, members]) => {
-          const paths = members.map((s) => s.path);
+          const paths = members.filter((s) => !s.shared).map((s) => s.path);
           const on = paths.filter((p) => ticked.has(p)).length;
           return (
             <section class="group" key={source}>
               <header>
                 <label class="tick">
-                  <input
-                    type="checkbox"
-                    aria-label={`Select all from ${source || "untracked skills"}`}
-                    checked={on === paths.length}
-                    ref={(el) => {
-                      if (el) el.indeterminate = on > 0 && on < paths.length;
-                    }}
-                    onChange={(e) => toggle(paths, e.currentTarget.checked)}
-                  />
+                  {paths.length > 0 && (
+                    <input
+                      type="checkbox"
+                      aria-label={`Select all from ${source || "untracked skills"}`}
+                      checked={on === paths.length}
+                      ref={(el) => {
+                        if (el) el.indeterminate = on > 0 && on < paths.length;
+                      }}
+                      onChange={(e) => toggle(paths, e.currentTarget.checked)}
+                    />
+                  )}
                 </label>
                 <h2>{source || "Not tracked"}</h2>
                 {source.includes("/") && (
@@ -636,12 +761,14 @@ function Installed(props: {
                   return (
                     <li key={s.path} data-current={s.path === openPath}>
                       <label class={`tick swatch ${cloth(s.source)}`}>
-                        <input
-                          type="checkbox"
-                          aria-label={`Select ${s.name}`}
-                          checked={ticked.has(s.path)}
-                          onChange={(e) => toggle([s.path], e.currentTarget.checked)}
-                        />
+                        {!s.shared && (
+                          <input
+                            type="checkbox"
+                            aria-label={`Select ${s.name}`}
+                            checked={ticked.has(s.path)}
+                            onChange={(e) => toggle([s.path], e.currentTarget.checked)}
+                          />
+                        )}
                       </label>
                       <button
                         class="row"
@@ -653,6 +780,9 @@ function Installed(props: {
                         {STATUS[status].short && status !== "untracked" && (
                           <span class={`status ${status}`}>{STATUS[status].short}</span>
                         )}
+                        <span class="tokens" title={words(s.tokens)}>
+                          {short(s.tokens)}
+                        </span>
                         <span class="about">{s.description || "No description"}</span>
                       </button>
                     </li>
@@ -669,17 +799,18 @@ function Installed(props: {
           <SkillDetail
             key={open.path}
             skill={open}
-            scope={props.scope}
+            scope={open.shared ? "global" : props.scope}
             status={statusOf(open, checks)}
             reason={checks.get(open.name)?.reason ?? null}
             busy={busy}
             update={() => updateNames([open])}
             remove={() => props.remove([open])}
+            manageGlobal={props.manageGlobal}
+            audits={props.auditsOf(open)}
             back={() => turn(open.path, () => setOpenPath(null))}
           />
         ) : (
-          skills &&
-          skills.length > 0 && (
+          all.length > 0 && (
             <Overview
               title={props.project ? `${count(all.length, "skill")} in ${props.project}` : count(all.length, "global skill")}
               project={props.project ? shorten(props.scope) : null}
@@ -689,6 +820,7 @@ function Installed(props: {
               outdated={outdated}
               untracked={withStatus("untracked").length}
               deleted={withStatus("deleted_upstream").length}
+              highRisk={highRisk.length}
               failed={withStatus("unknown").length}
               checkState={checkState}
               recheck={props.recheck}
@@ -712,6 +844,7 @@ function Overview(props: {
   outdated: Skill[];
   untracked: number;
   deleted: number;
+  highRisk: number;
   failed: number;
   checkState: { loading: boolean; error: string | null };
   recheck: () => void;
@@ -721,14 +854,21 @@ function Overview(props: {
 }) {
   const { outdated, checkState } = props;
   const agents = [...new Set(props.skills.flatMap((s) => s.agents))].sort();
+  const shared = props.skills.filter((s) => s.shared).length;
+  const own = props.skills.length - shared;
+  const sum = (skills: Skill[]) => skills.reduce((n, s) => n + s.tokens, 0);
+  const longest = Math.max(1, ...props.skills.map((s) => s.tokens));
+  const [hovered, setHovered] = useState<Skill | null>(null);
   return (
     <div class="overview">
       <header>
         <div>
           <h2>{props.title}</h2>
-          <p class="lede">Used by {list.format(agents)}.</p>
+          <p class="lede">
+            Used by {list.format(agents)}.{shared > 0 && ` Includes ${count(shared, "global skill")}.`}
+          </p>
         </div>
-        {!checkState.loading && !checkState.error && (
+        {own > 0 && !checkState.loading && !checkState.error && (
           <div class="actions">
             <button class="btn" disabled={props.busy} onClick={props.recheck}>
               Check again
@@ -741,7 +881,7 @@ function Overview(props: {
           </div>
         )}
       </header>
-      {checkState.loading ? (
+      {own === 0 ? null : checkState.loading ? (
         <Loading label="Checking for updates" />
       ) : checkState.error ? (
         <Problem text={`Unable to check for updates. ${checkState.error}`} retry={props.recheck} />
@@ -749,7 +889,9 @@ function Overview(props: {
         <p>
           {outdated.length > 0
             ? "Updating replaces any edits you made to those files. The current versions are backed up first."
-            : "Everything is up to date."}
+            : shared > 0
+              ? "This project’s own skills are up to date."
+              : "Everything is up to date."}
           {props.failed > 0 && ` ${count(props.failed, "skill")} could not be checked.`}
         </p>
       )}
@@ -757,23 +899,61 @@ function Overview(props: {
       {/* The list beside it has the same skills in words, so keyboards and screen readers skip the picture. */}
       <div class="shelf" aria-hidden="true">
         {props.shelf.map(([source, members]) =>
-          members.map((s, i) => (
-            <button
-              key={s.path}
-              tabIndex={-1}
-              data-path={s.path}
-              class={`spine ${cloth(source)} ${i === 0 ? "first" : ""} ${outdated.includes(s) ? "outdated" : ""}`}
-              style={{ width: `${Math.min(3.2, Math.max(1.3, Math.sqrt(s.tokens) / 27))}em` }}
-              onClick={() => props.open(s.path)}
-            >
-              <span>{s.name}</span>
-            </button>
-          )),
+          members.map((s, i) => {
+            const size = spineSize(s, longest);
+            return (
+              <button
+                key={s.path}
+                tabIndex={-1}
+                data-path={s.path}
+                class={`spine ${cloth(source)} ${i === 0 ? "first" : ""} ${outdated.includes(s) ? "outdated" : ""}`}
+                style={size.spine}
+                onClick={() => props.open(s.path)}
+                onMouseEnter={() => setHovered(s)}
+                onMouseLeave={() => setHovered(null)}
+              >
+                <span style={size.name}>{s.name}</span>
+              </button>
+            );
+          }),
         )}
+        <div class="used" data-hovering={hovered !== null}>
+          {props.shelf.map(([source, members]) =>
+            members.map((s) => (
+              <i
+                key={s.path}
+                class={`${cloth(source)} ${s.path === hovered?.path ? "on" : ""}`}
+                style={{ width: `${(s.tokens / CONTEXT_WINDOW) * 100}%` }}
+              />
+            )),
+          )}
+        </div>
       </div>
-      <p class="key">Colour shows the source, thickness the length of the instructions. A ribbon means an update.</p>
+      <p class="window">
+        <span>
+          {hovered
+            ? `${hovered.name}: ${short(hovered.tokens)} tokens, ${percent.format(hovered.tokens / CONTEXT_WINDOW)} of the window`
+            : `${short(sum(props.shelf.flatMap(([, members]) => members)))} tokens if an agent opens them all`}
+        </span>
+        <span>{short(CONTEXT_WINDOW)} context window</span>
+      </p>
+      <p class="key">
+        Colour shows the source. The taller and thicker the spine, the longer the instructions. A ribbon means an update.
+      </p>
 
       <div class="facts">
+        {props.highRisk > 0 && (
+          <section>
+            <h3>{props.highRisk} rated high risk</h3>
+            <p>
+              By at least one security scanner on skills.sh. That isn’t proof of anything bad, but read them, and the scan
+              report, before you rely on them.
+            </p>
+            <button class="btn" onClick={() => props.show("high_risk")}>
+              Show high risk
+            </button>
+          </section>
+        )}
         {props.deleted > 0 && (
           <section>
             <h3>{props.deleted} deleted upstream</h3>
@@ -826,9 +1006,18 @@ function SkillDetail(props: {
   busy: boolean;
   update: () => void;
   remove: () => void;
+  manageGlobal: () => void;
+  audits: Audit[];
   back: () => void;
 }) {
   const { skill, status } = props;
+  /** What to show instead of the instructions: one of its files, or what an update changes. */
+  const [instead, setInstead] = useState<{ file: string } | "changes" | null>(null);
+  const reading = useRef<HTMLElement>(null);
+  const showInstead = (what: typeof instead) => {
+    setInstead(what);
+    reading.current?.scrollIntoView({ block: "start" });
+  };
   const doc = useLoad(
     (signal) => get<SkillDoc>("/api/skill", { scope: props.scope, path: skill.path }, signal),
     [skill.path, skill.updatedAt],
@@ -844,13 +1033,24 @@ function SkillDetail(props: {
       />
       <div class="actions">
         {status === "outdated" && (
-          <button class="btn update" disabled={props.busy} onClick={props.update}>
-            Update skill
+          <>
+            <button class="btn update" disabled={props.busy} onClick={props.update}>
+              Update skill
+            </button>
+            <button class="btn" onClick={() => showInstead("changes")}>
+              See what changes
+            </button>
+          </>
+        )}
+        {skill.shared ? (
+          <button class="btn" disabled={props.busy} onClick={props.manageGlobal}>
+            Go to Global skills
+          </button>
+        ) : (
+          <button class="btn danger-quiet" disabled={props.busy} onClick={props.remove}>
+            Remove skill
           </button>
         )}
-        <button class="btn danger-quiet" disabled={props.busy} onClick={props.remove}>
-          Remove skill
-        </button>
       </div>
       <dl>
         <dt>Status</dt>
@@ -866,6 +1066,12 @@ function SkillDetail(props: {
         )}
         <dt>Length</dt>
         <dd>{words(skill.tokens)}</dd>
+        {skill.state !== "untracked" && (
+          <>
+            <dt>Security</dt>
+            <Security audits={props.audits} />
+          </>
+        )}
         <dt>Used by</dt>
         <dd>{list.format(skill.agents)}</dd>
         {skill.installedAt && (
@@ -884,30 +1090,118 @@ function SkillDetail(props: {
         <dd>
           <code>{shorten(skill.path)}</code>
         </dd>
-        {doc.data && doc.data.files.length > 1 && (
+        {doc.data && doc.data.files.length > 0 && (
           <>
-            <dt>Files</dt>
+            <dt>Other files</dt>
             <dd>
-              <details>
-                <summary>{count(doc.data.files.length, "file")}</summary>
-                <ul class="files">
-                  {doc.data.files.map((f) => (
-                    <li>
-                      <code>{f}</code>
-                    </li>
-                  ))}
-                </ul>
-              </details>
+              <Files files={doc.data.files} open={(file) => showInstead({ file })} />
             </dd>
           </>
         )}
       </dl>
-      <section class="doc" aria-label="Instructions">
-        {doc.loading && <Loading label="Loading instructions" />}
-        {doc.error && <Problem text={doc.error} />}
-        {doc.data && <Markdown html={doc.data.html} />}
+      <section class="doc" ref={reading} aria-label={instead ? "Details" : "Instructions"}>
+        {instead && (
+          <header>
+            <h3>{instead === "changes" ? "What the update changes" : <code>{instead.file}</code>}</h3>
+            <button class="btn" onClick={() => showInstead(null)}>
+              Back to instructions
+            </button>
+          </header>
+        )}
+        {instead === "changes" ? (
+          <Changes scope={props.scope} skill={skill} />
+        ) : instead ? (
+          <FileText key={instead.file} scope={props.scope} path={skill.path} file={instead.file} />
+        ) : (
+          <>
+            {doc.loading && <Loading label="Loading instructions" />}
+            {doc.error && <Problem text={doc.error} />}
+            {doc.data && <Markdown html={doc.data.html} />}
+          </>
+        )}
       </section>
     </article>
+  );
+}
+
+const KINDS: { kind: SkillFile["kind"]; title: string; about: string }[] = [
+  { kind: "read", title: "Read when needed", about: "An agent opens these only if the task calls for it." },
+  { kind: "run", title: "Scripts and programs", about: "Usually run, not read, so only their output takes up context." },
+  { kind: "other", title: "Data and the rest", about: "For the scripts, or to copy from. Rarely read in full." },
+];
+
+function Files({ files, open }: { files: SkillFile[]; open: (file: string) => void }) {
+  const groups = KINDS.map((k) => ({ ...k, files: files.filter((f) => f.kind === k.kind) })).filter((g) => g.files.length > 0);
+  const toRead = groups.find((g) => g.kind === "read")?.files.reduce((n, f) => n + f.tokens, 0) ?? 0;
+  return (
+    <details>
+      <summary>
+        {count(files.length, "file")}
+        {toRead > 0 && `, with up to ${short(toRead)} more tokens to read when needed`}
+      </summary>
+      {groups.map((g) => (
+        <section class="files">
+          <h3>
+            {g.title} <span class="n">{g.files.length}</span>
+          </h3>
+          <p>{g.about}</p>
+          <ul>
+            {g.files.map((f) => (
+              <li>
+                {f.binary ? (
+                  <code>{f.path}</code>
+                ) : (
+                  <button onClick={() => open(f.path)}>
+                    <code>{f.path}</code>
+                  </button>
+                )}
+                <span>{g.kind === "read" ? `${short(f.tokens)} tokens` : size.format(f.bytes)}</span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ))}
+    </details>
+  );
+}
+
+function FileText(props: { scope: string; path: string; file: string }) {
+  const text = useLoad((signal) => get<FileDoc>("/api/file", props, signal), []);
+  return (
+    <>
+      {text.loading && <Loading label="Loading the file" />}
+      {text.error && <Problem text={text.error} />}
+      {text.data && <Markdown html={text.data.html} />}
+      {text.data?.cut && <p class="note">This file is long, so only the beginning is shown.</p>}
+    </>
+  );
+}
+
+function Changes({ scope, skill }: { scope: string; skill: Skill }) {
+  const changes = useLoad(
+    (signal) => get<FileChange[]>("/api/changes", { scope, path: skill.path }, signal),
+    [skill.path, skill.updatedAt],
+  );
+  return (
+    <>
+      {changes.loading && <Loading label="Fetching the new version to compare" />}
+      {changes.error && <Problem text={changes.error} />}
+      {changes.data && (
+        <p class="note">
+          {changes.data.length > 0
+            ? "Red lines go away, including any edits of yours. Shaded lines are new. Nothing has been updated yet."
+            : "The files stay the same. Updating only renews the record of which version you have."}
+        </p>
+      )}
+      {changes.data?.map((c) => (
+        <section class="change">
+          <h4>
+            <code>{c.path}</code> <span class="status">{c.change}</span>
+          </h4>
+          {c.html ? <Markdown html={c.html} /> : <p class="note">There is no text to compare.</p>}
+        </section>
+      ))}
+    </>
   );
 }
 
@@ -1079,7 +1373,6 @@ function PreviewDetail(props: {
     [found.source, found.name],
   );
   const slug = /^[\w.-]+\/[\w.-]+$/.test(found.source) ? found.source : null;
-  const risky = preview.data?.audits.filter((a) => !["safe", "low"].includes(a.risk) || a.alerts > 0) ?? [];
   return (
     <article>
       <Cover
@@ -1114,13 +1407,7 @@ function PreviewDetail(props: {
             <dt>Length</dt>
             <dd>{words(preview.data.tokens)}</dd>
             <dt>Security</dt>
-            <dd class={risky.length > 0 ? "risky" : undefined}>
-              {preview.data.audits.length === 0
-                ? "No scan results for this skill"
-                : preview.data.audits
-                    .map((a) => `${a.scanner}: ${a.risk}${a.alerts > 0 ? `, ${count(a.alerts, "alert")}` : ""}`)
-                    .join(" · ")}
-            </dd>
+            <Security audits={preview.data.audits} />
           </>
         )}
       </dl>

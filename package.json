@@ -17,6 +17,7 @@
   "dependencies": {
     "@fontsource-variable/onest": "^5.3.2",
     "@fontsource-variable/sofia-sans-extra-condensed": "^5.3.1",
+    "highlight.js": "^11.13.0",
     "preact": "^11.3.0",
     "skills": "1.12.2"
   },

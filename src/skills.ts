@@ -1,16 +1,19 @@
 // Everything that touches skills goes through the `skills` CLI, so its lock files stay the source of truth.
 // This file only adds what the CLI lacks: descriptions, previews, and a backup before anything is lost.
 import { existsSync } from "node:fs";
-import { cp, mkdir, readdir, readFile, stat } from "node:fs/promises";
-import { homedir } from "node:os";
-import { basename, join } from "node:path";
-import type { Audit, Change, CheckResult, FoundSkill, Preview, Scope, Skill, SkillDoc } from "./types";
+import { cp, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, extname, join } from "node:path";
+import hljs from "highlight.js/lib/common";
+import { getSupportedAgents } from "skills";
+import type { Audit, Change, CheckResult, FileChange, FileDoc, FoundSkill, Preview, Scope, Skill, SkillDoc, SkillFile } from "./types";
 
 const HOME = process.env.HOME ?? homedir();
 // The standalone build contains the CLI and calls itself to run it. See the end of server.ts.
 const CLI = typeof APP_JS === "string" ? "__skills" : Bun.resolveSync("skills/bin/cli.mjs", import.meta.dir);
 const PROJECTS_DIR = process.env.YAASS_PROJECTS ?? join(HOME, "code");
 export const BACKUP_DIR = join(process.env.XDG_DATA_HOME || join(HOME, ".local/share"), "yaass/backups");
+const UNDO_FILE = ".undo.json";
 
 /** An error whose message is meant for the person using the app. */
 export class UserError extends Error {}
@@ -19,10 +22,10 @@ export class UserError extends Error {}
 
 type Run = { stdout: string; stderr: string; exitCode: number };
 
-async function run(args: string[], scope: string, timeout = 60_000): Promise<Run> {
+async function run(args: string[], scope: string, timeout = 60_000, env: Record<string, string | undefined> = {}): Promise<Run> {
   const proc = Bun.spawn([process.execPath, CLI, ...args], {
     cwd: scope === "global" ? HOME : scope,
-    env: { ...process.env, NO_COLOR: "1" },
+    env: { ...process.env, NO_COLOR: "1", ...env },
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
@@ -50,8 +53,8 @@ export function parseCliJson<T>(stdout: string): T[] | null {
 }
 
 // The exit code is no use here: `check` exits with 1 when it finds updates, and failures are in the JSON.
-async function runJson<T>(args: string[], scope: string, timeout?: number): Promise<T[]> {
-  const { stdout, stderr, exitCode } = await run([...args, "--json"], scope, timeout);
+async function runJson<T>(args: string[], scope: string, timeout?: number, env?: Record<string, string | undefined>): Promise<T[]> {
+  const { stdout, stderr, exitCode } = await run([...args, "--json"], scope, timeout, env);
   const rows = parseCliJson<T>(stdout);
   if (rows) return rows;
   if (!stdout.trim() && exitCode === 0) return [];
@@ -114,33 +117,43 @@ const tokens = (text: string) => Math.round(text.length / 4);
 
 type CliSkill = {
   name: string;
-  path: string;
+  /** null: in the lock file, but its folder is gone. */
+  path: string | null;
   agents: string[];
   source: string | null;
   sourceUrl: string | null;
   status: string;
 };
 
-async function lockDates(): Promise<Record<string, { installedAt?: string; updatedAt?: string }>> {
+type LockEntry = { installedAt?: string; updatedAt?: string };
+type Lock = { version: number; skills: Record<string, LockEntry> };
+
+const lockPath = (scope: string) =>
+  scope !== "global"
+    ? join(scope, "skills-lock.json")
+    : process.env.XDG_STATE_HOME
+      ? join(process.env.XDG_STATE_HOME, "skills/.skill-lock.json")
+      : join(HOME, ".agents/.skill-lock.json");
+
+async function readLock(scope: string): Promise<Lock | null> {
   try {
-    return JSON.parse(await readFile(join(HOME, ".agents/.skill-lock.json"), "utf8")).skills ?? {};
+    const lock = JSON.parse(await readFile(lockPath(scope), "utf8")) as Lock;
+    return lock.skills ? lock : null;
   } catch {
-    return {};
+    return null;
   }
 }
 
 export async function listSkills(scope: string): Promise<Skill[]> {
-  const [skills, dates] = await Promise.all([
-    runJson<CliSkill>(["ls", scopeFlag(scope)], scope),
-    scope === "global" ? lockDates() : {},
-  ]);
+  const [skills, lock] = await Promise.all([runJson<CliSkill>(["ls", scopeFlag(scope)], scope), readLock(scope)]);
   return Promise.all(
-    skills.map(async (s) => {
-      const text = await readFile(join(s.path, "SKILL.md"), "utf8").catch(() => "");
-      const date = (dates as Awaited<ReturnType<typeof lockDates>>)[s.name];
+    skills.map(async ({ path, ...s }) => {
+      if (!path) return null;
+      const text = await readFile(join(path, "SKILL.md"), "utf8").catch(() => "");
+      const date = lock?.skills[s.name];
       return {
         name: s.name,
-        path: s.path,
+        path,
         agents: s.agents,
         source: s.source,
         sourceUrl: s.sourceUrl?.startsWith("https://") ? s.sourceUrl.replace(/\.git$/, "") : null,
@@ -151,22 +164,84 @@ export async function listSkills(scope: string): Promise<Skill[]> {
         updatedAt: date?.updatedAt ?? null,
       } satisfies Skill;
     }),
+  ).then((all) => all.filter((s) => s !== null));
+}
+
+async function findSkill(scope: string, path: string): Promise<Skill> {
+  const skill = (await listSkills(scope)).find((s) => s.path === path);
+  if (!skill) throw new UserError("That skill is no longer installed.");
+  return skill;
+}
+
+const PROSE = /\.(md|mdx|markdown|txt|rst|adoc)$/i;
+const SCRIPT = /\.(sh|bash|zsh|fish|ps1|bat|cmd|py|rb|pl|lua|php|js|mjs|cjs|ts|mts|cts|tsx|jsx|go|rs|swift|exe|wasm|jar)$/i;
+
+/** Like git: a NUL byte near the start means it is not text. */
+const isBinary = (bytes: Uint8Array) => bytes.subarray(0, 8000).includes(0);
+
+/**
+ * What an agent does with a file. A skill can't say, so this goes by the name, then by the executable bit and the
+ * first line. Prose comes first, because some repositories mark every file as executable.
+ */
+export function kindOf(path: string, mode: number, bytes: Uint8Array): SkillFile["kind"] {
+  if (/(^|\/)(licen[cs]e|notice|copying)[^/]*$/i.test(path)) return "other";
+  if (PROSE.test(path) && !isBinary(bytes)) return "read";
+  return SCRIPT.test(path) || (mode & 0o111) !== 0 || (bytes[0] === 0x23 && bytes[1] === 0x21) ? "run" : "other";
+}
+
+/** Everything except SKILL.md. Links are left out: they could point anywhere on this computer. */
+export async function listFiles(dir: string): Promise<SkillFile[]> {
+  const entries = await readdir(dir, { recursive: true, withFileTypes: true });
+  const files = await Promise.all(
+    entries
+      .filter((f) => f.isFile())
+      .map(async (f): Promise<SkillFile> => {
+        const full = join(f.parentPath, f.name);
+        const [{ mode, size }, bytes] = await Promise.all([stat(full), readFile(full)]);
+        const binary = isBinary(bytes);
+        return {
+          path: full.slice(dir.length + 1),
+          kind: kindOf(f.name, mode, bytes),
+          bytes: size,
+          tokens: binary ? 0 : tokens(bytes.toString("utf8")),
+          binary,
+        };
+      }),
   );
+  return files.filter((f) => f.path !== "SKILL.md").sort((a, b) => a.path.localeCompare(b.path));
 }
 
 export async function readSkill(scope: string, path: string): Promise<SkillDoc> {
-  const skill = (await listSkills(scope)).find((s) => s.path === path);
-  if (!skill) throw new UserError("That skill is no longer installed.");
-  const text = await readFile(join(skill.path, "SKILL.md"), "utf8");
-  const files = await readdir(skill.path, { recursive: true, withFileTypes: true });
-  return {
-    html: await renderMarkdown(parseSkillFile(text).body),
-    files: files
-      .filter((f) => !f.isDirectory())
-      .map((f) => join(f.parentPath, f.name).slice(skill.path.length + 1))
-      .sort(),
-  };
+  const skill = await findSkill(scope, path);
+  const [text, files] = await Promise.all([readFile(join(skill.path, "SKILL.md"), "utf8"), listFiles(skill.path)]);
+  return { html: await renderMarkdown(parseSkillFile(text).body), files };
 }
+
+const LONGEST_FILE = 200_000;
+
+export async function readSkillFile(scope: string, path: string, name: string): Promise<FileDoc> {
+  const skill = await findSkill(scope, path);
+  // Only names from the list, so a request can't climb out of the folder.
+  const file = (await listFiles(skill.path)).find((f) => f.path === name);
+  if (!file) throw new UserError("That file is no longer there.");
+  if (file.binary) throw new UserError("This is not a text file, so it can’t be shown.");
+  const text = await readFile(join(skill.path, file.path), "utf8");
+  const shown = text.slice(0, LONGEST_FILE);
+  const html = PROSE.test(name) ? await renderMarkdown(parseSkillFile(shown).body) : codeBlock(shown, extname(name).slice(1));
+  return { html, cut: shown.length < text.length };
+}
+
+const unescape = (html: string) =>
+  html.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"').replaceAll("&amp;", "&");
+
+const codeBlock = (code: string, language: string) =>
+  `<pre><code>${hljs.getLanguage(language) ? hljs.highlight(code, { language }).value : Bun.escapeHTML(code)}</code></pre>`;
+
+/** Marks up code blocks that name their language. highlight.js escapes the code again. */
+const highlight = (html: string) =>
+  html.replace(/(<code class="language-([^"]+)">)([^<]*)/g, (block, tag, language, code) =>
+    hljs.getLanguage(language) ? tag + hljs.highlight(unescape(code), { language }).value : block,
+  );
 
 /**
  * Skill files come from strangers, and this page can install and delete things. Raw HTML is escaped, only
@@ -186,7 +261,7 @@ export async function renderMarkdown(markdown: string): Promise<string> {
       },
     })
     .on("img", { element: (el) => void el.replace(el.getAttribute("alt") ?? "") })
-    .transform(new Response(html))
+    .transform(new Response(highlight(html)))
     .text();
 }
 
@@ -279,19 +354,53 @@ export async function previewSkill(source: string, name: string): Promise<Omit<P
   return { description, tokens: tokens(body), html: await renderMarkdown(body), files: [] };
 }
 
+const SCANNERS: Record<string, [label: string, page: string]> = {
+  ath: ["Gen", "agent-trust-hub"],
+  socket: ["Socket", "socket"],
+  snyk: ["Snyk", "snyk"],
+};
+
 /** The scan results skills.sh shows. Absent for private or new skills, so a miss is not an error. */
-export async function auditSkill(source: string, name: string): Promise<Audit[]> {
+export async function auditSkills(source: string, names: string[]): Promise<Record<string, Audit[]>> {
   try {
-    const url = `https://www.skills.sh/tele/audit?${new URLSearchParams({ source, skills: name })}`;
+    const url = `https://www.skills.sh/tele/audit?${new URLSearchParams({ source, skills: names.join(",") })}`;
     const response = await fetch(url, { signal: AbortSignal.timeout(8_000) });
     const data = (await response.json()) as Record<string, Record<string, { risk?: string; alerts?: number }>>;
-    const labels: Record<string, string> = { ath: "Gen", socket: "Socket", snyk: "Snyk" };
-    return Object.entries(data[name] ?? {})
-      .filter(([key, value]) => key in labels && typeof value?.risk === "string")
-      .map(([key, value]) => ({ scanner: labels[key]!, risk: value.risk!, alerts: value.alerts ?? 0 }));
+    return Object.fromEntries(
+      names.map((name) => [
+        name,
+        Object.entries(data[name] ?? {})
+          .filter(([key, value]) => key in SCANNERS && typeof value?.risk === "string")
+          .map(([key, value]) => ({
+            scanner: SCANNERS[key]![0],
+            risk: value.risk!,
+            alerts: value.alerts ?? 0,
+            url: `https://skills.sh/${source}/${encodeURIComponent(name)}/security/${SCANNERS[key]![1]}`,
+          })),
+      ]),
+    );
   } catch {
-    return [];
+    return {};
   }
+}
+
+/** Asked without signing in, GitHub only admits to public repositories. */
+const isPublic = (source: string) =>
+  fetch(`https://github.com/${source}`, { method: "HEAD", signal: AbortSignal.timeout(8_000) }).then(
+    (response) => response.ok,
+    () => false,
+  );
+
+/** Scan results of installed skills, by name. The names of private skills never leave this computer. */
+export async function auditInstalled(scope: string): Promise<Record<string, Audit[]>> {
+  const bySource = new Map<string, string[]>();
+  for (const s of await listSkills(scope))
+    if (s.state !== "untracked" && s.source && /^[\w.-]+\/[\w.-]+$/.test(s.source))
+      bySource.set(s.source, [...(bySource.get(s.source) ?? []), s.name]);
+  const found = await Promise.all(
+    [...bySource].map(async ([source, names]) => ((await isPublic(source)) ? auditSkills(source, names) : {})),
+  );
+  return Object.assign({}, ...found);
 }
 
 // ---------------------------------------------------------------- changing skills
@@ -304,18 +413,162 @@ const toChange = (r: CliChange): Change => ({
   error: r.error ?? (r.status === "skipped" ? (r.reason ?? null) : null),
 });
 
+/** Where a skill was: a folder, copied to `copy` in the backup, or a link. */
+type Place = { path: string; link: string } | { path: string; copy: string };
+type Undo = { scope: string; lockVersion: number | null; skills: { name: string; lock: LockEntry | null; places: Place[] }[] };
+
+/** Every agent has a folder for skills. A skill is really in one of them, and usually linked from the others. */
+async function placesOf(skill: Skill, scope: string): Promise<string[]> {
+  const dirs = getSupportedAgents().map((a) => (scope === "global" ? a.globalSkillsDir : join(scope, a.projectSkillsDir)));
+  // The library asks the system for the home folder, not $HOME. The tests set $HOME, and must not get the real one.
+  const inHome = (dir: string) => (dir.startsWith(`${homedir()}/`) ? join(HOME, dir.slice(homedir().length)) : dir);
+  const paths = dirs.filter((d) => d !== null).map((d) => join(scope === "global" ? inHome(d) : d, basename(skill.path)));
+  return [...new Set([skill.path, await realpath(skill.path), ...paths])];
+}
+
 /** Copies the skills as they are now, because the CLI overwrites local edits and deletes for good. */
-async function backup(skills: Skill[]): Promise<string | null> {
+async function backup(scope: string, skills: Skill[]): Promise<string | null> {
   if (skills.length === 0) return null;
   const dir = join(BACKUP_DIR, new Date().toISOString().replace(/[:.]/g, "-"));
   await mkdir(dir, { recursive: true });
+  const lock = await readLock(scope);
+  const undo: Undo = { scope, lockVersion: lock?.version ?? null, skills: [] };
   // ponytail: backups are never pruned; skills are small text files. Add a limit if the folder grows.
   for (const [i, skill] of skills.entries()) {
     const name = basename(skill.path);
     const taken = skills.slice(0, i).some((s) => basename(s.path) === name);
-    await cp(skill.path, join(dir, taken ? `${name}-${i}` : name), { recursive: true, dereference: true });
+    const copy = taken ? `${name}-${i}` : name;
+    await cp(skill.path, join(dir, copy), { recursive: true, dereference: true });
+
+    const main = await realpath(skill.path);
+    const places: Place[] = [];
+    for (const [j, path] of (await placesOf(skill, scope)).entries()) {
+      const found = await lstat(path).catch(() => null);
+      if (found?.isSymbolicLink()) places.push({ path, link: await readlink(path) });
+      else if (found?.isDirectory() && (await realpath(path)) === main) places.push({ path, copy });
+      else if (found?.isDirectory()) {
+        await cp(path, join(dir, ".more", `${i}-${j}`), { recursive: true });
+        places.push({ path, copy: join(".more", `${i}-${j}`) });
+      }
+    }
+    undo.skills.push({ name: skill.name, lock: lock?.skills[skill.name] ?? null, places });
   }
+  await writeFile(join(dir, UNDO_FILE), JSON.stringify(undo, null, 2));
   return dir;
+}
+
+/** Same layout as the CLI writes, so a project's lock file shows no changes in git after an undo. */
+const sortKeys = (value: unknown): unknown =>
+  value && typeof value === "object" && !Array.isArray(value)
+    ? Object.fromEntries(
+        Object.entries(value)
+          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+          .map(([k, v]) => [k, sortKeys(v)]),
+      )
+    : value;
+
+async function restoreLock({ scope, lockVersion, skills }: Undo) {
+  const lock = (await readLock(scope)) ?? (lockVersion === null ? null : { version: lockVersion, skills: {} });
+  if (!lock) return;
+  for (const s of skills) {
+    if (s.lock) lock.skills[s.name] = s.lock;
+    else delete lock.skills[s.name];
+  }
+  const path = lockPath(scope);
+  await writeFile(`${path}.yaass`, `${JSON.stringify(sortKeys(lock), null, 2)}\n`);
+  await rename(`${path}.yaass`, path);
+}
+
+/** Puts back what an update or a removal changed: files, links and lock entries. What is there now is backed up too. */
+export const undoChange = (id: unknown): Promise<Outcome> =>
+  exclusive(async () => {
+    if (typeof id !== "string" || !/^[\dTZ-]+$/.test(id)) throw new UserError("That backup was not found.");
+    const dir = join(BACKUP_DIR, id);
+    const undo = await readFile(join(dir, UNDO_FILE), "utf8").then(
+      (text) => JSON.parse(text) as Undo,
+      () => null,
+    );
+    if (!undo) throw new UserError("That backup was not found.");
+    const scope = await assertScope(undo.scope);
+    const names = undo.skills.map((s) => s.name);
+    const saved = await backup(scope, (await listSkills(scope)).filter((s) => names.includes(s.name)));
+    for (const place of undo.skills.flatMap((s) => s.places)) {
+      await mkdir(dirname(place.path), { recursive: true });
+      if ("link" in place) {
+        await rm(place.path, { recursive: true, force: true });
+        await symlink(place.link, place.path);
+      } else {
+        // Copied in full before anything is replaced, so a full disk can't leave half a skill.
+        const next = `${place.path}.yaass`;
+        await cp(join(dir, place.copy), next, { recursive: true });
+        await rm(place.path, { recursive: true, force: true });
+        await rename(next, place.path);
+      }
+    }
+    await restoreLock(undo);
+    return { results: names.map((name) => ({ name, status: "restored", error: null })), backup: saved };
+  });
+
+// ---------------------------------------------------------------- what an update would change
+
+/** `git diff` of two folders, a part per file. */
+export function parseDiff(diff: string): FileChange[] {
+  return diff
+    .split(/^(?=diff --git )/m)
+    .filter((part) => part.startsWith("diff --git "))
+    .map((part) => {
+      const start = part.search(/^@@ /m);
+      const head = start < 0 ? part : part.slice(0, start);
+      const path =
+        /^(?:\+\+\+|---) "?(?:old|new)\/(.+?)"?\t?$/m.exec(head)?.[1] ?? /^diff --git "?old\/(.+?)"? "?(?:old|new)\//.exec(head)?.[1] ?? "?";
+      const change = /^new file/m.test(head) ? "added" : /^deleted file/m.test(head) ? "removed" : "changed";
+      const shown = part.slice(start, start + LONGEST_FILE);
+      return { path, change, html: start < 0 ? null : codeBlock(shown, "diff") };
+    });
+}
+
+/**
+ * Runs the real update on a copy of the skill in a temporary folder and compares the two. So it shows what
+ * the CLI would really do, and nothing here has to know how it finds the new version.
+ */
+export async function previewUpdate(scope: string, path: string): Promise<FileChange[]> {
+  const skill = await findSkill(scope, path);
+  const lock = await readLock(scope);
+  const entry = lock?.skills[skill.name];
+  if (!lock || !entry) throw new UserError("This skill is not tracked, so there is nothing to compare it with.");
+  const dir = await mkdtemp(join(tmpdir(), "yaass-"));
+  try {
+    const home = join(dir, "home");
+    const copy = join(home, ".agents/skills", basename(await realpath(skill.path)));
+    await cp(skill.path, join(dir, "old"), { recursive: true, dereference: true });
+    await cp(join(dir, "old"), copy, { recursive: true });
+    await writeFile(
+      join(home, scope === "global" ? ".agents/.skill-lock.json" : "skills-lock.json"),
+      JSON.stringify({ version: lock.version, skills: { [skill.name]: entry } }),
+    );
+    // With this HOME the CLI can't reach the real skills. Git still needs your settings for private repositories.
+    const env = {
+      HOME: home,
+      XDG_STATE_HOME: undefined,
+      XDG_CONFIG_HOME: undefined,
+      CLAUDE_CONFIG_DIR: undefined,
+      GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL ?? join(HOME, ".gitconfig"),
+      GH_CONFIG_DIR: process.env.GH_CONFIG_DIR ?? join(process.env.XDG_CONFIG_HOME || join(HOME, ".config"), "gh"),
+      DISABLE_TELEMETRY: "1",
+    };
+    const rows = await runJson<CliChange>(["update", skill.name, scopeFlag(scope), "-y"], home, 120_000, env);
+    const failed = rows.map(toChange).find((r) => r.error);
+    if (failed) throw new UserError(`Unable to get the new version. ${failed.error}`);
+    await rename(copy, join(dir, "new"));
+    const git = Bun.spawn(["git", "-c", "core.quotePath=false", "diff", "--no-index", "--no-prefix", "--no-color", "--no-ext-diff", "old", "new"], {
+      cwd: dir,
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    return parseDiff(await new Response(git.stdout).text());
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 }
 
 async function installed(scope: string, names: string[]): Promise<Skill[]> {
@@ -330,21 +583,21 @@ type Outcome = { results: Change[]; backup: string | null };
 export const installSkills = (scope: string, source: string, names: string[]): Promise<Outcome> =>
   exclusive(async () => {
     const replaced = (await listSkills(scope)).filter((s) => names.includes(s.name));
-    const saved = await backup(replaced);
+    const saved = await backup(scope, replaced);
     const args = ["add", source, scopeFlag(scope), ...names.flatMap((n) => ["-s", n]), "-y"];
     return { results: (await runJson<CliChange>(args, scope, 180_000)).map(toChange), backup: saved };
   });
 
 export const updateSkills = (scope: string, names: string[]): Promise<Outcome> =>
   exclusive(async () => {
-    const saved = await backup(await installed(scope, names));
+    const saved = await backup(scope, await installed(scope, names));
     const args = ["update", ...names, scopeFlag(scope), "-y"];
     return { results: (await runJson<CliChange>(args, scope, 180_000)).map(toChange), backup: saved };
   });
 
 export const removeSkills = (scope: string, names: string[]): Promise<Outcome> =>
   exclusive(async () => {
-    const saved = await backup(await installed(scope, names));
+    const saved = await backup(scope, await installed(scope, names));
     const args = ["remove", ...names, scopeFlag(scope), "-y"];
     return { results: (await runJson<CliChange>(args, scope)).map(toChange), backup: saved };
   });

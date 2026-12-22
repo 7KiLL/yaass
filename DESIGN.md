@@ -7,7 +7,8 @@ A skill is a small manual that an agent reads. So the app is a shelf of manuals.
 | What you see | What it means |
 |---|---|
 | Colour of a spine | The source it came from. Each source keeps its colour |
-| Thickness | How long the instructions are, so how much an agent has to read |
+| Height and thickness | How long the instructions are, so how much an agent has to read |
+| The lowest board | A context window of 200k tokens, to scale. The coloured part is what these skills would fill |
 | Yellow ribbon | There is an update |
 | Dashed outline, no colour | Added by hand, or not installed yet |
 
@@ -19,7 +20,7 @@ readers use the list and skip the shelf.
 ## Rules
 
 1. **Colour always means something.** Cloth colours are sources, yellow is an update, red is removal or failure. The
-   rest of the interface is grey. Never use a cloth colour for a button.
+   rest of the interface is grey, highlighted code included. Never use a cloth colour for a button.
 2. **One loud thing.** The shelf and the cover are loud. The list, facts and forms stay quiet.
 3. **Two typefaces.** Sofia Sans Extra Condensed for spines, covers and the big title, because skill names are long and
    spines are narrow. Onest for everything else. Both have Cyrillic.

@@ -331,6 +331,15 @@ kbd:not(:first-child, kbd + kbd) {
 .tools > label {
   font-weight: 500;
 }
+.tools > .include {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  justify-self: start;
+  font-size: 0.875rem;
+  font-weight: 400;
+  cursor: pointer;
+}
 .find {
   display: flex;
   gap: 0.5rem;
@@ -472,6 +481,15 @@ kbd:not(:first-child, kbd + kbd) {
   color: var(--text-muted);
   white-space: nowrap;
 }
+.installed .row {
+  grid-template-columns: minmax(0, 1fr) auto auto;
+}
+.tokens {
+  grid-column: 3;
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
 .status.outdated {
   padding-inline: 0.4rem;
   border-radius: 0.1875rem;
@@ -524,14 +542,19 @@ kbd:not(:first-child, kbd + kbd) {
   display: flex;
   flex-wrap: wrap;
   align-items: flex-end;
+  position: relative;
   gap: 4rem 0.25rem;
-  margin-block: 3rem 3.75rem;
+  margin-block: 3rem 1.125rem;
   overflow-x: clip;
   isolation: isolate;
   font: 700 2.25rem/1 var(--display);
 }
-.shelf:has(:nth-child(15)) {
+.shelf:has(> :nth-child(15)) {
   font-size: 1.625rem;
+}
+/* room for the ribbons */
+.shelf:has(.outdated) {
+  margin-block-end: 3rem;
 }
 .spine {
   position: relative;
@@ -548,8 +571,7 @@ kbd:not(:first-child, kbd + kbd) {
   display: flex;
   align-items: center;
   width: 100%;
-  min-height: 6.5em;
-  max-height: 11em;
+  height: 100%;
   padding: 0.5em 0;
   overflow: hidden;
   border-radius: 0.1875rem 0.1875rem 0 0;
@@ -568,6 +590,32 @@ kbd:not(:first-child, kbd + kbd) {
   inset: 100% -100vw auto;
   block-size: 0.625rem;
   background: var(--text);
+}
+/* The lowest board is a context window, drawn to scale: this is the part the skills would fill. */
+.used {
+  position: absolute;
+  inset: calc(100% + 2px) 2px auto;
+  display: flex;
+  block-size: calc(0.625rem - 4px);
+  overflow: hidden;
+}
+.used i {
+  flex: none;
+  background: var(--cloth);
+}
+.used[data-hovering="true"] i:not(.on) {
+  opacity: 0.25;
+}
+.used .on {
+  min-inline-size: 3px;
+}
+.window {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0 2rem;
+  margin-block-end: 1.25rem;
+  font-size: 0.875rem;
 }
 .spine.outdated::after,
 .cover.outdated::after {
@@ -657,7 +705,7 @@ dt {
 dd {
   max-inline-size: 65ch;
 }
-dd.risky {
+dd .risky {
   color: var(--danger);
   font-weight: 500;
 }
@@ -665,7 +713,72 @@ summary {
   cursor: pointer;
 }
 .files {
-  margin-block-start: 0.375rem;
+  margin-block-start: 0.875rem;
+}
+.files h3 {
+  font-size: 0.9375rem;
+  font-weight: 600;
+}
+.files p,
+.files li span,
+.note {
+  font-size: 0.875rem;
+  color: var(--text-muted);
+}
+.files ul {
+  margin-block-start: 0.25rem;
+  padding: 0;
+  list-style: none;
+}
+.files li {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 1rem;
+  padding-block: 0.125rem;
+}
+.files li span {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+.files code {
+  overflow-wrap: anywhere;
+}
+.files button {
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: start;
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+.doc > header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+  margin-block-end: 1rem;
+}
+.doc > header h3 {
+  font-size: 1.0625rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.change {
+  margin-block-start: 1.5rem;
+}
+.change h4 {
+  margin-block-end: 0.5rem;
+  font-weight: 600;
+}
+.change .markdown {
+  max-inline-size: none;
+}
+/* Instructions are prose with very long lines, so a comparison wraps them. */
+.change pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .installed-note {
   color: var(--text-muted);
@@ -736,6 +849,22 @@ summary {
 }
 .markdown pre code {
   overflow-wrap: normal;
+}
+/* Greys and weight only: colour is taken. See DESIGN.md. */
+.markdown :is(.hljs-comment, .hljs-quote, .hljs-string, .hljs-meta) {
+  color: var(--text-muted);
+}
+.markdown :is(.hljs-comment, .hljs-quote) {
+  font-style: italic;
+}
+.markdown :is(.hljs-keyword, .hljs-built_in, .hljs-title, .hljs-section, .hljs-name, .hljs-attr, .hljs-selector-tag) {
+  font-weight: 700;
+}
+.markdown .hljs-deletion {
+  color: var(--danger);
+}
+.markdown .hljs-addition {
+  background: var(--selected);
 }
 .markdown :not(pre) > code {
   padding: 0.1em 0.3em;
@@ -907,7 +1036,13 @@ dialog .actions {
     flex-wrap: nowrap;
     overflow: auto hidden;
     padding-block: 0.75rem 3.25rem;
+  }
+  .shelf,
+  .shelf:has(.outdated) {
     margin-block-end: 0.5rem;
+  }
+  .used {
+    inset-block: auto calc(2.625rem + 2px);
   }
   input[type="search"],
   select {

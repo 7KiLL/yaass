@@ -12,7 +12,8 @@ Skills are folders of instructions that agents such as Claude Code and Codex fol
 people read them. This app puts them on a shelf:
 
 - **Colour** is the repository a skill came from.
-- **Thickness** is how long it is, so how much your agent has to read.
+- **Height and thickness** are how long it is, so how much your agent has to read.
+- **The board** is a 200k-token context window. Its coloured part is what your skills would fill if an agent opened them all.
 - **A yellow ribbon** means there is an update.
 
 It runs the [`skills`](https://github.com/vercel-labs/skills) CLI underneath and uses its files, so you can switch between
@@ -40,8 +41,15 @@ To uninstall, run `bun remove -g yaass`. Your skills stay where they are.
 
 **Look after what you have.** Read a skill in full, see where it came from and which agents use it. Update or remove one,
 several or everything from one source. Switch between your global skills and those of a project with the menu at the top.
+**See what changes** compares your copy with the new version before you update.
+A project also shows the global skills, because its agents see them too. Turn that off with “Include global skills”.
 
 ![The page of one skill: a purple cover with its name, buttons to update or remove it, its source and length, and its full instructions](docs/skill.webp)
+
+**Know what is in it.** Next to its instructions, a skill can have files that an agent reads when needed, scripts that it
+runs, and data. The app lists them apart, because only the first kind costs tokens to read. It also shows the security
+scans of what you installed. For that it sends the names of skills from public GitHub repositories to skills.sh, and never
+those from private ones.
 
 **Read before you install.** Search [skills.sh](https://skills.sh) or enter a repository, and read the instructions and
 the security scan results before anything is installed.
@@ -55,7 +63,8 @@ the security scan results before anything is installed.
 The CLI deletes for good, and its global updates overwrite your edits without asking. So before every update, removal and
 reinstall, the app copies the skill to `~/.local/share/yaass/backups/<time>/`.
 
-To restore one, copy its folder back to `~/.agents/skills/` or `~/.claude/skills/`. Old backups are never deleted.
+After an update or a removal, **Undo** puts back the files, the links from each agent and the entry in the lock file. For an
+older backup, copy its folder back to `~/.agents/skills/` or `~/.claude/skills/`. Old backups are never deleted.
 
 ## Updates to the app
 
